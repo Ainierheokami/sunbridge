@@ -995,6 +995,9 @@ function parseSunshineJson(result, operation) {
 
 function displayScaleRequestBody(body = {}) {
   const payload = { scale_percent: Number(body.scalePercent) };
+  // target "current": the display this stream captures (hosts that know it ignore the name and id; older
+  // hosts ignore target and use them).
+  if (body.target === 'current') payload.target = 'current';
   if (body.displayName) payload.display_name = String(body.displayName);
   if (body.deviceId) payload.device_id = String(body.deviceId);
   return payload;
@@ -3442,7 +3445,9 @@ async function sendClipboardToHost(session, mime, data, signal) {
 const hostFileOffers = Files.createOfferStore(); // id -> { hostId, offer }
 const localFileOffers = Files.createOfferStore(); // id -> { hostId, count }
 const pendingFilePulls = new Map(); // ticket -> { session, pull, at }
-const FILE_PULL_TTL_MS = 60 * 1000;
+// How long the host waits for a chunk: 30 s plus its length at 64 KiB/s (Sunshine's ticket deadline), so a
+// slow upload of a 4 MiB chunk isn't dropped here while the host still waits for it.
+const filePullTtlMs = (pull) => 30 * 1000 + Math.ceil((pull.length * 1000) / (64 * 1024)) + 5 * 1000;
 const FILE_OFFER_MAX_BODY = 4 * 1024 * 1024;
 
 function handleHostFileOffer(session, payload) {
@@ -3463,7 +3468,7 @@ async function answerFilePull(session, pull, data, error) {
   try {
     await requestHost(host, `/api/v1/file-transfer/chunk/${pull.ticket}`, {}, {
       secure: true, identityParams: false, method: 'POST', body: data?.length ? data : Buffer.alloc(0),
-      headers: error ? { 'X-File-Transfer-Error': error } : {}, timeout: 60000,
+      headers: error ? { 'X-File-Transfer-Error': error } : {}, timeout: filePullTtlMs(pull),
     });
   } catch (requestError) {
     LOG.warn('stream', 'clipboard', `把文件分块交给主机失败：${safeError(requestError)}`);
@@ -3477,7 +3482,7 @@ function handleHostFilePull(session, payload) {
   if (!offer || offer.hostId !== session.hostId) { void answerFilePull(session, pull, null, 'not_found'); return; }
   if (!mediaGatewayClientCount(session)) { void answerFilePull(session, pull, null, 'gone'); return; }
   const now = Date.now();
-  for (const [ticket, pending] of pendingFilePulls) if (now - pending.at > FILE_PULL_TTL_MS) pendingFilePulls.delete(ticket);
+  for (const [ticket, pending] of pendingFilePulls) if (now - pending.at > filePullTtlMs(pending.pull)) pendingFilePulls.delete(ticket);
   pendingFilePulls.set(pull.ticket, { session, pull, at: now });
   broadcastGatewayJson(session, { type: 'file-pull', ...pull });
 }
@@ -4067,6 +4072,9 @@ async function handleApi(request, response, pathname) {
   if (pathname === '/api/bridge/display-scale/options' && request.method === 'POST') {
     const host = findHost(body);
     const params = {};
+    // Hosts that know target=current answer with the display this stream captures, and say so ("target":
+    // "current"); older ones ignore it and answer for the display named, or their primary one.
+    if (body.target === 'current') params.target = 'current';
     if (body.displayName) params.display_name = String(body.displayName);
     if (body.deviceId) params.device_id = String(body.deviceId);
     const result = await requestHost(host, '/display-scale-options', params, {

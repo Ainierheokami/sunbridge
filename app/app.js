@@ -82,7 +82,8 @@
     bridgePollTimer: null,
     bridgePollBusy: false,
     bridgePollGeneration: 0,
-    displayScale: { supported: [100, 125, 150, 175, 200, 225, 250, 300, 350], current: 100, displayName: null, deviceId: null },
+    displayScale: { supported: [100, 125, 150, 175, 200, 225, 250, 300, 350], current: 100, hostId: null, target: null, displayName: null, friendlyName: null, deviceId: null },
+    displayScaleSync: 0,
     displayScaleTimer: null,
     displayScaleRequest: null,
   };
@@ -2229,18 +2230,40 @@
   const syncFloatingButtons = () => {
     qsa('[data-action="toggle-floating"]').forEach((button) => button.setAttribute('aria-pressed', String(Boolean(state.touchBar?.isPanelOpen?.(button.dataset.panel)))));
   };
-  // The slider shows the host's own Windows display scale and changes it only when moved: nothing is kept in
-  // this browser and pushed back at the next stream. (sunbridge.setting.stream-scale was the old picture zoom,
-  // 50-150 %; it must not be read as a DPI.)
+  // Host display scale (Windows DPI). The slider shows the host's value for the display this stream captures
+  // (target "current": with several displays, the host's primary one is often not the streamed one).
+  // A value picked here is kept in this browser only, per host and per display kind (the virtual display's id
+  // changes each time it is created), and applied when this browser starts or joins a stream: a phone's 150 %
+  // doesn't follow the desktop, and a browser that never picked one leaves the host as it is.
+  // (sunbridge.setting.stream-scale was the old picture zoom, 50-150 %; it must not be read as a DPI.)
+  const DISPLAY_SCALE_STORE = 'sunbridge.display-scale.v1';
+  const DISPLAY_SCALE_VALUES = [100, 125, 150, 175, 200, 225, 250, 300, 350];
+  const isVirtualDisplay = (display) => [display?.displayName, display?.friendlyName, display?.deviceId]
+    .some((value) => /zako|virtual/i.test(String(value || '')));
+  const displayScaleKey = (host, display) => (host?.id ? `${host.id}.${isVirtualDisplay(display) ? 'virtual' : 'physical'}` : null);
+  const savedDisplayScales = () => {
+    try { return JSON.parse(localStorage.getItem(DISPLAY_SCALE_STORE) || '{}') || {}; } catch { return {}; }
+  };
+  const savedDisplayScale = (host, display) => {
+    const value = Number(savedDisplayScales()[displayScaleKey(host, display)]);
+    return Number.isInteger(value) && value >= 100 && value <= 350 ? value : null;
+  };
+  const saveDisplayScale = (host, display, value) => {
+    const key = displayScaleKey(host, display);
+    if (!key) return;
+    const all = savedDisplayScales();
+    all[key] = value;
+    try { localStorage.setItem(DISPLAY_SCALE_STORE, JSON.stringify(all)); } catch { /* storage blocked */ }
+  };
   const videoZoom = () => state.displayScale.current ?? 100;
   const nearestDisplayScale = (value) => {
-    const values = state.displayScale.supported?.length ? state.displayScale.supported : [100, 125, 150, 175, 200, 225, 250, 300, 350];
+    const values = state.displayScale.supported?.length ? state.displayScale.supported : DISPLAY_SCALE_VALUES;
     return values.reduce((best, item) => Math.abs(item - value) < Math.abs(best - value) ? item : best, values[0]);
   };
   const updateDisplayScaleControl = () => {
     const control = qs('[data-drawer-scale]');
     if (control) {
-      const values = state.displayScale.supported?.length ? state.displayScale.supported : [100, 125, 150, 175, 200, 225, 250, 300, 350];
+      const values = state.displayScale.supported?.length ? state.displayScale.supported : DISPLAY_SCALE_VALUES;
       control.min = String(values[0]);
       control.max = String(values[values.length - 1]);
       control.step = '1';
@@ -2249,16 +2272,20 @@
     const value = qs('[data-drawer-scale-value]');
     if (value) value.textContent = `${nearestDisplayScale(videoZoom())}%`;
   };
-  const queueDisplayScale = (value) => {
+  // remember: false when applying this browser's saved value (it is already the saved one).
+  const queueDisplayScale = (value, { remember = true } = {}) => {
     const scale = nearestDisplayScale(Number(value) || 100);
     state.displayScale.current = scale;
     updateDisplayScaleControl();
     if (!state.streamHost || bridge.isDemo) return;
+    const host = state.streamHost;
+    const display = { ...state.displayScale };
+    if (remember) saveDisplayScale(host, display, scale);
     window.clearTimeout(state.displayScaleTimer);
     state.displayScaleTimer = window.setTimeout(() => {
       const generation = (state.displayScaleGeneration || 0) + 1;
       state.displayScaleGeneration = generation;
-      state.displayScaleRequest = bridge.setDisplayScale(state.streamHost, scale, state.displayScale)
+      state.displayScaleRequest = bridge.setDisplayScale(host, scale, display)
         .then((result) => {
           if (generation !== state.displayScaleGeneration) return;
           const applied = Number(result.result?.current_scale_percent);
@@ -2270,19 +2297,49 @@
         });
     }, 350);
   };
+  // The scale options of the streamed display. A host that knows target=current answers 409 until the stream's
+  // capture is up: ask again for a few seconds. One that doesn't know it answers without "target": then the
+  // display is only known by the last answer (or the host's primary one), the behaviour before target existed.
+  const currentDisplayScaleOptions = async (host, generation) => {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (attempt) await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      if (generation !== state.displayScaleSync || state.streamHost !== host) return null;
+      try {
+        const options = (await bridge.displayScaleOptions(host, { target: 'current' })).options || {};
+        if (options.target === 'current') return { options, current: true };
+        const fallback = state.displayScale.hostId === host.id ? state.displayScale : {};
+        return { options: (await bridge.displayScaleOptions(host, fallback)).options || {}, current: false };
+      } catch (error) {
+        if (error?.status !== 409) throw error;
+      }
+    }
+    return null;
+  };
   const syncDisplayScale = async () => {
     if (!state.streamHost) return;
+    const host = state.streamHost;
+    const generation = (state.displayScaleSync || 0) + 1;
+    state.displayScaleSync = generation;
     try {
-      const response = await bridge.displayScaleOptions(state.streamHost, state.displayScale);
-      const options = response.options || {};
+      const found = await currentDisplayScaleOptions(host, generation);
+      if (!found || generation !== state.displayScaleSync) { updateDisplayScaleControl(); return; }
+      const { options } = found;
       const supported = (Array.isArray(options.supported_scale_percents) ? options.supported_scale_percents : [])
         .map(Number).filter((value) => Number.isInteger(value) && value >= 100 && value <= 350).sort((a, b) => a - b);
-      if (supported.length) state.displayScale.supported = [...new Set(supported)];
-      state.displayScale.displayName = options.display_name || state.displayScale.displayName || null;
-      state.displayScale.deviceId = options.device_id || state.displayScale.deviceId || null;
-      const current = Number(options.current_scale_percent);
-      state.displayScale.current = Number.isInteger(current) ? current : state.displayScale.current;
+      state.displayScale = {
+        supported: supported.length ? [...new Set(supported)] : DISPLAY_SCALE_VALUES,
+        current: Number.isInteger(Number(options.current_scale_percent)) ? Number(options.current_scale_percent) : null,
+        hostId: host.id,
+        target: found.current ? 'current' : null,
+        displayName: options.display_name || null,
+        friendlyName: options.friendly_name || null,
+        deviceId: options.device_id || null,
+      };
       updateDisplayScaleControl();
+      const saved = savedDisplayScale(host, state.displayScale);
+      if (saved != null && options.scale_set_supported !== false && nearestDisplayScale(saved) !== state.displayScale.current) {
+        queueDisplayScale(saved, { remember: false });
+      }
     } catch {
       updateDisplayScaleControl();
     }

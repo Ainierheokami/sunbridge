@@ -181,13 +181,13 @@
     }
 
     async displayScaleOptions(hostOrInput, display = {}) {
-      const input = { ...this.inputForHost(hostOrInput), displayName: display.displayName || null, deviceId: display.deviceId || null };
-      if (this.demo) return { options: { success: true, display_name: 'Demo display', current_scale_percent: 100, recommended_scale_percent: 125, supported_scale_percents: [100, 125, 150, 175, 200, 225, 250, 300], scale_set_supported: true } };
+      const input = { ...this.inputForHost(hostOrInput), target: display.target || null, displayName: display.displayName || null, deviceId: display.deviceId || null };
+      if (this.demo) return { options: { success: true, target: display.target || undefined, display_name: 'Demo display', current_scale_percent: 100, recommended_scale_percent: 125, supported_scale_percents: [100, 125, 150, 175, 200, 225, 250, 300], scale_set_supported: true } };
       return this.request('/api/bridge/display-scale/options', { method: 'POST', body: input, timeoutMs: 20000 });
     }
 
     async setDisplayScale(hostOrInput, scalePercent, display = {}) {
-      const input = { ...this.inputForHost(hostOrInput), scalePercent: Number(scalePercent), displayName: display.displayName || null, deviceId: display.deviceId || null };
+      const input = { ...this.inputForHost(hostOrInput), scalePercent: Number(scalePercent), target: display.target || null, displayName: display.displayName || null, deviceId: display.deviceId || null };
       if (this.demo) return { result: { success: true, current_scale_percent: input.scalePercent, effective_immediately: true, restart_required: false } };
       return this.request('/api/bridge/display-scale', { method: 'POST', body: input, timeoutMs: 20000 });
     }
