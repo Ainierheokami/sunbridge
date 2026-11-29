@@ -2298,8 +2298,10 @@
     }, 350);
   };
   // The scale options of the streamed display. A host that knows target=current answers 409 until the stream's
-  // capture is up: ask again for a few seconds. One that doesn't know it answers without "target": then the
-  // display is only known by the last answer (or the host's primary one), the behaviour before target existed.
+  // capture is up: ask again for a few seconds. One that doesn't know it (Foundation Sunshine before #1188)
+  // answers without "target": then ask for its default display (no selector), which is what a Sunbridge stream
+  // always captures. Not a display remembered from an earlier answer (it may belong to another stream or a
+  // changed primary), and not the host's /displays list, which leaves out the display being captured.
   const currentDisplayScaleOptions = async (host, generation) => {
     for (let attempt = 0; attempt < 6; attempt += 1) {
       if (attempt) await new Promise((resolve) => window.setTimeout(resolve, 1000));
@@ -2307,8 +2309,7 @@
       try {
         const options = (await bridge.displayScaleOptions(host, { target: 'current' })).options || {};
         if (options.target === 'current') return { options, current: true };
-        const fallback = state.displayScale.hostId === host.id ? state.displayScale : {};
-        return { options: (await bridge.displayScaleOptions(host, fallback)).options || {}, current: false };
+        return { options: (await bridge.displayScaleOptions(host, {})).options || {}, current: false };
       } catch (error) {
         if (error?.status !== 409) throw error;
       }
