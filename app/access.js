@@ -437,13 +437,14 @@
   }
 
   function updateSummary(info) {
+    if (info.gitError) return { text: info.gitError, tone: 'warn' };
     if (!info.checkedAt) return { text: t('service.notChecked') };
     const count = info.behind;
     switch (info.state) {
       case 'up-to-date': return { text: t('service.upToDate'), tone: 'ok' };
       case 'ahead': return { text: t('service.ahead', { count: info.ahead }), tone: 'ok' };
       case 'available': return { text: t('service.available', { count }), tone: 'new' };
-      case 'dirty': return { text: t('service.dirty', { count, files: info.changedFiles.slice(0, 3).join(', ') }), tone: 'warn' };
+      case 'dirty': return { text: t('service.dirty', { count, files: (info.blockingFiles || info.changedFiles).slice(0, 3).join(', ') }), tone: 'warn' };
       case 'diverged': return { text: t('service.diverged', { count, ahead: info.ahead }), tone: 'warn' };
       case 'no-upstream': return { text: t('service.noUpstream', { branch: info.branch }), tone: 'warn' };
       case 'manual': return { text: t('service.manual', { date: fmtDate(info.commits[0]?.date), subject: info.commits[0]?.subject || '' }), tone: 'warn' };
@@ -456,7 +457,7 @@
     if (!view) return;
     const info = state.update;
     const output = h('p', { class: 'security-message', role: 'status' });
-    const installed = !info ? '' : info.kind === 'git'
+    const installed = !info ? '' : info.gitError ? t('service.versionGitUnavailable', { version: info.version }) : info.kind === 'git'
       ? t('service.versionGit', { version: info.version, commit: short(info.commit?.hash), date: fmtDate(info.commit?.date), branch: info.branch })
       : t('service.versionArchive', { version: info.version });
     const summary = info ? updateSummary(info) : { text: '' };
