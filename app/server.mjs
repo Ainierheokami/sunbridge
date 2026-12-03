@@ -4194,7 +4194,16 @@ async function handleApi(request, response, pathname) {
     if (!requireTwoFactor(request, response, 'stream')) return;
     const session = await launchHost({ ...body, clientAddress: auth.clientIp(request) });
     auth.grantStream(request, session?.id);
-    LOG.info('stream', 'launch', `开始串流：${session?.appName || ''} · ${session?.hostName || ''} · ${codecNegotiationText(session?.codecNegotiation)}`, requestFields(request));
+    LOG.info('stream', 'launch', `开始串流：${session?.appName || ''} · ${session?.hostName || ''} · ${codecNegotiationText(session?.codecNegotiation)}`, {
+      ...requestFields(request),
+      width: session?.width,
+      height: session?.height,
+      fps: session?.fps,
+      bitrateMode: session?.abr?.mode,
+      targetBitrateKbps: session?.abr?.targetKbps,
+      encoderBitrateKbps: session?.abr?.encoderKbps,
+      frameTransport: session?.frameTransport,
+    });
     jsonResponse(response, 200, { ok: true, session });
     return;
   }
