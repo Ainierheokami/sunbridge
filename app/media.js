@@ -1946,9 +1946,11 @@
         rtcWorked = true;
         clearTimeout(rtcRestartTimer);
         rtcRestartTimer = null;
+        worker.postMessage({ type: 'rtc-active' });
         transport('webrtc');
       } else if (message.type === 'webrtc-unavailable' || message.type === 'webrtc-closed') {
         const reason = message.reason || 'closed';
+        worker.postMessage({ type: 'rtc-inactive' });
         if (rtc) {
           if (message.type === 'webrtc-unavailable') {
             const current = rtc;

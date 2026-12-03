@@ -64,7 +64,7 @@ importScripts('media.js');
     socket.onmessage = (event) => {
       const data = event.data;
       if (typeof data === 'string') { post({ type: 'socket-text', data }); return; }
-      handleMedia(data, Date.now());
+      handleMedia(data, Date.now(), 0, data.byteLength, 'websocket');
     };
     if (audio) openAudioSocket();
   }
@@ -73,7 +73,7 @@ importScripts('media.js');
   // here; audio too once the worklet's port has arrived, until then its envelopes go to the page. lostBefore:
   // frames lost on the way right before this one (the pipeline then waits for a keyframe and asks for one).
   // ownBytes: what to count for this message (DataChannel fragments are counted as they arrive).
-  function handleMedia(data, arrivedAt, lostBefore = 0, ownBytes = data.byteLength) {
+  function handleMedia(data, arrivedAt, lostBefore = 0, ownBytes = data.byteLength, transport = 'websocket') {
     // Video stays here. Audio is decoded here too once the worklet's port has arrived; until then (or when
     // the page decodes it) its envelopes go to the page as one buffer.
     const forward = [];
@@ -85,7 +85,7 @@ importScripts('media.js');
         if (envelope.stream === 'audio') {
           if (audioPipeline) audioPipeline.ingest(envelope);
           else { forward.push(view); forwardBytes += view.length; }
-        } else if (envelope.stream === 'video-frame' || envelope.stream === 'video') {
+        } else if ((envelope.stream === 'video-frame' || envelope.stream === 'video') && !(transport === 'websocket' && rtcActive)) {
           if (lostBefore) { envelope.flags += lostBefore; lostBefore = 0; }
           pipeline.ingest(envelope);
         }
@@ -117,6 +117,9 @@ importScripts('media.js');
   let rtcExpected = null;
   let rtcBytes = 0; // fragment bytes not yet reported
   let rtcTimer = null;
+  // Once the DataChannel starts delivering video, ignore stale WebSocket video that was already queued
+  // before the handoff. Audio can continue on either path.
+  let rtcActive = false;
   let rtcReassembler = Media.createRtcReassembler({ isStale: (sequence) => rtcExpected != null && seqBefore(sequence, rtcExpected) });
   let rtcRecoveredSent = 0;
   let rtcRecoveredBefore = 0;
@@ -126,6 +129,7 @@ importScripts('media.js');
     // sequence, or each new frame would look older than it and be dropped.
     rtcReady.clear();
     rtcExpected = null;
+    rtcActive = false;
     rtcRecoveredBefore += rtcReassembler.stats.recovered; // the count shown covers every connection
     rtcReassembler = Media.createRtcReassembler({ isStale: (sequence) => rtcExpected != null && seqBefore(sequence, rtcExpected) });
     for (const channel of [video, audioChannel]) channel.binaryType = 'arraybuffer';
@@ -145,6 +149,7 @@ importScripts('media.js');
   }
 
   function onVideoFragment(data) {
+    rtcActive = true;
     if (data instanceof ArrayBuffer) rtcBytes += data.byteLength;
     const now = performance.now();
     const frame = rtcReassembler.add(data, now);
@@ -163,7 +168,7 @@ importScripts('media.js');
       if (entry) {
         rtcReady.delete(rtcExpected);
         rtcExpected = (rtcExpected + 1) >>> 0;
-        handleMedia(entry.data, Date.now(), lost, 0);
+        handleMedia(entry.data, Date.now(), lost, 0, 'webrtc');
         lost = 0;
         continue;
       }
@@ -257,6 +262,8 @@ importScripts('media.js');
     else if (message.type === 'video-display') pipeline?.setDisplay(message.display);
     else if (message.type === 'audio-port') attachAudio(message.port);
     else if (message.type === 'rtc-channels') attachRtc(message);
+    else if (message.type === 'rtc-active') rtcActive = true;
+    else if (message.type === 'rtc-inactive') rtcActive = false;
     else if (message.type === 'send') {
       if (typeof message.data === 'string' && message.data.includes('"subscribe"')) {
         try { mainSubscribe = JSON.parse(message.data); } catch { /* not JSON */ }
