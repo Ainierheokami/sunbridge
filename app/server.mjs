@@ -95,6 +95,11 @@ const DRAIN_MAX_MS = 5000;
 const KEYFRAME_GRACE_MS = 2000;
 const KEYFRAME_GRACE_MAX_DELAY_MS = 1500;
 const ABR_REMOTE_START_KBPS = 8000;
+// A keyframe burst can briefly make one measurement look congested. Require a second sample before
+// changing the encoder and cap each governor correction so a short burst cannot make the picture jump blurry.
+const ABR_RATE_EWMA_ALPHA = 0.35;
+const ABR_OVERSHOOT_CONFIRM_WINDOWS = 2;
+const ABR_MAX_SCALE_DROP = 0.10;
 const MEDIA_STATS_INTERVAL_MS = 1000;
 const MEDIA_GATEWAY_BATCH_BYTES = 256 * 1024;
 const RTC_DISCONNECTED_GRACE_MS = 12000;
@@ -1605,27 +1610,46 @@ function governRate(session) {
   const totalBytes = session.frameTransport ? (media.forwardedBytes || 0) : (media.video?.bytes || 0) + (media.audio?.bytes || 0);
   const maxScale = session.frameTransport ? 100 / (100 - Math.min(80, session.fecPercent ?? ASSUMED_FEC_PERCENT)) : 1;
   const now = Date.now();
-  if (!abr.rateWindow || totalBytes < abr.rateWindow.bytes) { abr.rateWindow = { at: now, bytes: totalBytes }; return; }
+  if (!abr.rateWindow || totalBytes < abr.rateWindow.bytes) {
+    abr.rateWindow = { at: now, bytes: totalBytes };
+    abr.rateEwmaKbps = null;
+    abr.overshootWindows = 0;
+    abr.underTargetWindows = 0;
+    return;
+  }
   if (now - abr.rateWindow.at < 3000) return;
   const measuredKbps = ((totalBytes - abr.rateWindow.bytes) * 8) / (now - abr.rateWindow.at);
   abr.rateWindow = { at: now, bytes: totalBytes };
   abr.measuredKbps = Math.round(measuredKbps);
+  abr.rateEwmaKbps = abr.rateEwmaKbps == null
+    ? measuredKbps
+    : abr.rateEwmaKbps * (1 - ABR_RATE_EWMA_ALPHA) + measuredKbps * ABR_RATE_EWMA_ALPHA;
+  const smoothedKbps = abr.rateEwmaKbps;
   const scale = abr.encoderScale;
   let next = scale;
-  if (measuredKbps > abr.targetKbps * 1.1) {
+  if (smoothedKbps > abr.targetKbps * 1.1) {
     abr.overshootWindows += 1;
-    next = Math.max(0.3, scale * (abr.targetKbps / measuredKbps) * 0.97);
+    abr.underTargetWindows = 0;
+    if (abr.overshootWindows >= ABR_OVERSHOOT_CONFIRM_WINDOWS) {
+      const desired = scale * (abr.targetKbps / smoothedKbps) * 0.97;
+      next = Math.max(0.3, Math.max(scale * (1 - ABR_MAX_SCALE_DROP), desired));
+    }
   } else {
     abr.overshootWindows = 0;
-    if (measuredKbps < abr.targetKbps * 0.85 && scale < maxScale) next = Math.min(maxScale, scale * 1.08);
+    if (smoothedKbps < abr.targetKbps * 0.85) abr.underTargetWindows += 1;
+    else abr.underTargetWindows = 0;
+    if (abr.underTargetWindows >= ABR_OVERSHOOT_CONFIRM_WINDOWS && scale < maxScale) {
+      next = Math.min(maxScale, scale * 1.08);
+      abr.underTargetWindows = 0;
+    }
   }
   if (Math.abs(next - scale) / scale < 0.03) return;
   abr.encoderScale = next;
-  void applyBitrate(session, abr.targetKbps, measuredKbps > abr.targetKbps ? 'over-target' : 'relax', { force: true });
+  void applyBitrate(session, abr.targetKbps, smoothedKbps > abr.targetKbps ? 'over-target' : 'relax', { force: true });
 }
 
 function createAbrSegment(kbps) {
-  return { kbps, state: 'starting', goodSince: null, changedAt: Date.now(), ceilingKbps: null };
+  return { kbps, state: 'starting', goodSince: null, changedAt: Date.now(), ceilingKbps: null, congestedSamples: 0 };
 }
 
 // One control step. signal = { congested, severe, clean, capacityKbps }; returns nothing, moves segment.kbps.
@@ -1633,8 +1657,9 @@ function stepSegment(segment, signal, { capKbps, targetKbps, now }) {
   if (signal.congested) {
     segment.goodSince = null;
     segment.state = 'congested';
+    segment.congestedSamples = (segment.congestedSamples || 0) + 1;
     // Let the previous decrease show up in the measurements before cutting again.
-    if (now - segment.changedAt < (signal.severe ? 1500 : 2500)) return;
+    if (segment.congestedSamples < ABR_OVERSHOOT_CONFIRM_WINDOWS || now - segment.changedAt < (signal.severe ? 1500 : 2500)) return;
     const from = Math.min(segment.kbps, targetKbps);
     const capacity = signal.capacityKbps ? signal.capacityKbps * 0.9 : Infinity;
     const next = Math.max(ABR_MIN_KBPS, Math.min(from * (signal.severe ? 0.65 : 0.85), capacity));
@@ -1644,6 +1669,7 @@ function stepSegment(segment, signal, { capKbps, targetKbps, now }) {
     segment.changedAt = now;
     return;
   }
+  segment.congestedSamples = 0;
   if (!signal.clean) { segment.goodSince = null; segment.state = 'holding'; return; }
   segment.goodSince ||= now;
   // Not the segment that sets the target: nothing to learn above it.
@@ -3316,7 +3342,7 @@ async function launchHost(input) {
     // 10 ms audio packets halve the packet rate over the internet (GameStream clients do the same on slow links).
     audioPacketDurationMs: remoteClient ? 10 : 5,
     fecPercent: null,
-    abr: { mode: bitrateMode, capKbps, targetKbps, encoderKbps: bitrateKbps, encoderScale, overshootWindows: 0, measuredKbps: null, rateWindow: null, state: 'starting', method: null, changes: 0, lastChangeAt: Date.now(), remoteClient, limitedBy: null, host: createAbrSegment(capKbps), link: createAbrSegment(targetKbps) },
+    abr: { mode: bitrateMode, capKbps, targetKbps, encoderKbps: bitrateKbps, encoderScale, overshootWindows: 0, underTargetWindows: 0, rateEwmaKbps: null, measuredKbps: null, rateWindow: null, state: 'starting', method: null, changes: 0, lastChangeAt: Date.now(), remoteClient, limitedBy: null, host: createAbrSegment(capKbps), link: createAbrSegment(targetKbps) },
     launchOptions,
     resumed: resume,
     reconnects: 0,
@@ -3734,6 +3760,9 @@ function resizeSession(input = {}) {
     if (session.abr) {
       session.abr.capKbps = capKbps;
       session.abr.targetKbps = Math.min(session.abr.mode === 'auto' ? session.abr.targetKbps : capKbps, capKbps);
+      session.abr.rateEwmaKbps = null;
+      session.abr.overshootWindows = 0;
+      session.abr.underTargetWindows = 0;
       // A larger picture raises the cap: the segments probe up towards it from where they are.
       for (const segment of [session.abr.host, session.abr.link]) if (segment) segment.kbps = Math.min(segment.kbps, capKbps);
       bitrateKbps = Math.max(500, Math.round((session.abr.targetKbps * session.abr.encoderScale) / 100) * 100);
