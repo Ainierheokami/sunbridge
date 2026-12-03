@@ -1984,6 +1984,18 @@ class MediaGatewayClient {
     }
   }
 
+  // A WebRTC handoff starts a fresh frame sequence. Data still waiting in the WebSocket batch belongs to
+  // the old path and can arrive after the first WebRTC keyframe, which makes the decoder briefly show stale
+  // frames during startup or recovery.
+  discardMediaBatch() {
+    const discarded = { bytes: this.mediaBatchBytes, envelopes: this.mediaBatch.length };
+    this.mediaBatch = [];
+    this.mediaBatchBytes = 0;
+    this.mediaAudioCount = 0;
+    this.mediaFlushScheduled = false;
+    return discarded;
+  }
+
   close(code = 1000, reason = '') {
     if (this.closed) return;
     const text = Buffer.from(String(reason || '').slice(0, 123), 'utf8');
@@ -2200,12 +2212,16 @@ class MediaGatewayClient {
     rtc.ready = true;
     if (this.group) rtcGroups.add(this.group);
     this.rtcStatus = { ...this.rtcStatus, state: 'active' };
-    this.flushMedia();
-    // Start the DataChannel path on a keyframe.
+    // Drop the old WebSocket batch before starting the DataChannel path on a fresh keyframe. Sending it
+    // after the handoff can interleave stale frames with the new transport's first keyframe.
+    const discarded = this.discardMediaBatch();
     this.skipToKeyframe = true;
     this.armKeyframeRetry();
     this.sendJson({ type: 'webrtc-active' });
-    LOG.info('stream', 'webrtc', `浏览器媒体改走 WebRTC（UDP 端口 ${this.rtcStatus.port}）`);
+    LOG.info('stream', 'webrtc', `浏览器媒体改走 WebRTC（UDP 端口 ${this.rtcStatus.port}）`, {
+      discardedWebSocketBytes: discarded.bytes,
+      discardedWebSocketEnvelopes: discarded.envelopes,
+    });
   }
 
   sendRtc(envelope) {
