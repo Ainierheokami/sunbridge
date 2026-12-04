@@ -110,6 +110,7 @@
   // content: resolves 'accept', 'scale' (send the image scaled down) or null (don't).
   function createClipboardSync({ isEnabled = () => true, onNotice = () => {}, onState = () => {}, onProgress = () => {}, onConfirm = async () => 'accept', getConfirmBytes = () => DEFAULT_CONFIRM_BYTES, onFiles = null } = {}) {
     let capability = { text: false, image: false };
+    let controlReady = false;
     let lastFingerprint = null;
     let localFingerprint = null; // what this device's clipboard is known to hold (last sent from or written to it)
     let pendingInbound = null;
@@ -121,8 +122,8 @@
     let declinedFingerprint = null; // large local content the user chose not to send: not offered again on focus
     let receiveSerial = 0;
     const supported = Boolean(navigator.clipboard && window.isSecureContext);
-    const state = () => ({ supported, capability: { ...capability }, readBlocked, pending: Boolean(pendingInbound) });
-    const active = () => !stopped && supported && isEnabled() && (capability.text || capability.image);
+    const state = () => ({ supported, controlReady, capability: { ...capability }, readBlocked, pending: Boolean(pendingInbound) });
+    const active = () => !stopped && controlReady && supported && isEnabled() && (capability.text || capability.image);
 
     async function readLocal() {
       if (capability.image && typeof navigator.clipboard.read === 'function') {
@@ -454,6 +455,13 @@
 
     return {
       get state() { return state(); },
+      setControlReady(next) {
+        const ready = next === true;
+        if (ready === controlReady) return;
+        controlReady = ready;
+        onState(state());
+        if (ready && active() && document.hasFocus()) void sendLocal(false);
+      },
       setCapability(next) {
         const value = { text: Boolean(next?.text), image: Boolean(next?.image) };
         const changed = value.text !== capability.text || value.image !== capability.image;

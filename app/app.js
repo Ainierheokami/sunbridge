@@ -1832,6 +1832,7 @@
           queueStreamRender();
         } else if (message?.type === 'stats') {
           state.bridgeStats = message;
+          state.clipboardSync?.setControlReady?.(message.hostRttMs != null);
           state.clipboardSync?.setCapability(message.clipboard);
         } else if (message?.type === 'clipboard') {
           void state.clipboardSync?.receive(message);
