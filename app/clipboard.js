@@ -123,7 +123,8 @@
     let receiveSerial = 0;
     const supported = Boolean(navigator.clipboard && window.isSecureContext);
     const state = () => ({ supported, controlReady, capability: { ...capability }, readBlocked, pending: Boolean(pendingInbound) });
-    const active = () => !stopped && controlReady && supported && isEnabled() && (capability.text || capability.image);
+    const active = () => !stopped && supported && isEnabled() && (capability.text || capability.image);
+    const sendActive = () => active() && controlReady;
 
     async function readLocal() {
       if (capability.image && typeof navigator.clipboard.read === 'function') {
@@ -268,7 +269,7 @@
     }
 
     async function sendSnapshot(snap, manual, onAsk) {
-      if (!active() || !snap) return false;
+      if (!sendActive() || !snap) return false;
       // Files the host can paste as files: anything but a single picture.
       const picture = snap.files.length === 1 && !snap.folders && snap.files[0].type.startsWith('image/') && capability.image;
       if (onFiles && (snap.files.length || snap.folders) && !picture) {
@@ -297,7 +298,7 @@
     }
 
     async function sendLocal(manual, onAsk) {
-      if (!active() || busy) return false;
+      if (!sendActive() || busy) return false;
       busy = true;
       const current = beginTransfer('send');
       try {
@@ -393,7 +394,7 @@
     // clipboard is on the host. The paste event that follows the keydown carries it; a browser that sends no
     // paste event here falls back to reading the clipboard (the keypress allows that).
     function beforePaste({ fromKeybar = false } = {}) {
-      if (!active()) return null;
+      if (!sendActive()) return null;
       if (fromKeybar) return sendLocal(true);
       if (pasteWaiter) pasteWaiter.resolve();
       return new Promise((resolve) => {
@@ -460,7 +461,7 @@
         if (ready === controlReady) return;
         controlReady = ready;
         onState(state());
-        if (ready && active() && document.hasFocus()) void sendLocal(false);
+        if (ready && sendActive() && document.hasFocus()) void sendLocal(false);
       },
       setCapability(next) {
         const value = { text: Boolean(next?.text), image: Boolean(next?.image) };
@@ -469,7 +470,7 @@
         if (changed) {
           onState(state());
           // The host just started accepting: offer what is on this device's clipboard now.
-          if (active() && document.hasFocus()) void sendLocal(false);
+          if (sendActive() && document.hasFocus()) void sendLocal(false);
         }
       },
       sendNow: () => sendLocal(true),
