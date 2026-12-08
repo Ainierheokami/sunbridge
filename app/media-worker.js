@@ -41,7 +41,7 @@ importScripts('media.js');
 
   function open(message) {
     protocol = message.protocol;
-    audio = message.audio || null;
+    audio = message.transport === 'quic' ? null : (message.audio || null);
     pipeline = Media.createVideoPipeline(message.canvas, {
       ...message.video,
       onState: (stats) => post({ type: 'video-stats', stats }),
@@ -50,6 +50,12 @@ importScripts('media.js');
       onHardwareFallback: ({ codecFamily }) => post({ type: 'video-hardware-fallback', codecFamily }),
     });
     statsTimer = setInterval(postStats, STATS_INTERVAL_MS);
+    if (message.transport === 'quic') openQuic(message);
+    else openWebSocket(message);
+    if (audio) openAudioSocket();
+  }
+
+  function openWebSocket(message) {
     try {
       socket = new WebSocket(message.url, protocol);
     } catch (error) {
@@ -66,7 +72,70 @@ importScripts('media.js');
       if (typeof data === 'string') { post({ type: 'socket-text', data }); return; }
       handleMedia(data, Date.now(), 0, data.byteLength, 'websocket');
     };
-    if (audio) openAudioSocket();
+  }
+
+  function openQuic(message) {
+    let transport;
+    let writer = null;
+    let closedOnce = false;
+    const close = (event = { code: 1006, reason: 'QUIC closed', wasClean: false }) => {
+      if (closedOnce) return;
+      closedOnce = true;
+      post({ type: 'socket-close', code: event.code, reason: event.reason || '', wasClean: event.wasClean });
+    };
+    try {
+      transport = new WebTransport(message.url);
+      socket = {
+        readyState: 0,
+        protocol,
+        send(data) {
+          if (socket.readyState !== 1 || !writer) throw new Error('QUIC transport is not open');
+          const text = typeof data === 'string' ? data : JSON.stringify(data);
+          const bytes = new TextEncoder().encode(text);
+          const packet = new Uint8Array(bytes.length + 1);
+          packet[0] = 1;
+          packet.set(bytes, 1);
+          void writer.write(packet).catch(() => close());
+        },
+        close() { try { transport.close(); } catch { /* already closed */ } close({ code: 1000, reason: '', wasClean: true }); },
+      };
+    } catch (error) {
+      post({ type: 'socket-error', message: String(error?.message || error) });
+      close();
+      return;
+    }
+    const readDatagrams = async () => {
+      const reader = transport.datagrams.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const data = value instanceof Uint8Array ? value : new Uint8Array(value);
+          if (!data.length) continue;
+          const type = data[0];
+          const payload = data.slice(1);
+          if (type === 1) {
+            post({ type: 'socket-text', data: new TextDecoder().decode(payload) });
+          } else if (type === 2) {
+            onVideoFragment(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength));
+          } else if (type === 3) {
+            handleMedia(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength), Date.now(), 0, payload.byteLength, 'quic');
+          }
+        }
+      } catch { /* closed transport */ }
+      close();
+    };
+    transport.ready.then(async () => {
+      if (closedOnce) return;
+      writer = transport.datagrams.writable.getWriter();
+      socket.readyState = 1;
+      post({ type: 'socket-open', protocol });
+      void readDatagrams();
+    }).catch((error) => {
+      post({ type: 'socket-error', message: String(error?.message || error) });
+      close();
+    });
+    transport.closed.catch(() => {}).finally(() => close());
   }
 
   // One media message (from the socket, or a frame reassembled from the video DataChannel): video is decoded

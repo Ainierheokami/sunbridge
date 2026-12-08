@@ -126,13 +126,16 @@ async function status() {
   console.log(`  入口${environmentEntrypoint() ? dim('（由环境变量指定）') : ''}`);
   for (const entry of entrypoints()) {
     console.log(`    ${entry.name || entry.id}：${entry.https ? 'HTTPS' : 'HTTP'}，监听 ${entry.bind}:${entry.port}${entry.proxy.enabled ? `，反向代理 ${entry.proxy.trusted.join(', ')}` : ''}`);
-    if (entry.http3?.enabled) console.log(`      HTTP/3 / QUIC：${entry.bind}:${entry.http3.port || entry.port + 1}`);
+    if (entry.http3?.enabled) {
+      console.log(`      HTTP/3 / QUIC：${entry.bind}:${entry.http3.port || entry.port + 1}`);
+      console.log(`      WebTransport 媒体：${entry.bind}:${entry.http3.mediaPort || (entry.port + 2)}`);
+    }
     if (!entry.proxy.enabled) for (const url of entryUrls(entry)) console.log(`      ${cyan(url)}`);
   }
   console.log(`  允许的地址     ${config.allowedHosts.length ? config.allowedHosts.join(', ') : dim('不限')}`);
   const missing = missingDependencies();
   const missingWebrtc = missing.filter((name) => name === 'node-datachannel');
-  const missingHttp3 = missing.filter((name) => name === '@currentspace/http3');
+  const missingHttp3 = missing.filter((name) => name === '@currentspace/http3' || name === '@moq/web-transport');
   console.log(`  WebRTC 组件    ${missingWebrtc.length ? yellow(`未安装（${missingWebrtc.join('、')}）`) + dim(` —— 运行 ${SCRIPT} deps 安装`) : green('已安装')}${config.webrtc?.enabled === false ? dim('，已在设置中关闭') : ''}`);
   console.log(`  HTTP/3 组件    ${missingHttp3.length ? yellow('未安装') + dim(` —— 运行 ${SCRIPT} deps 安装`) : green('已安装')}`);
   const setupCode = readText(setupCodeFile(DATA_DIR));
@@ -171,7 +174,12 @@ function optionalDependencies() {
 // part for this platform missing (an interrupted download, node_modules copied from another OS).
 // Loaded in a child process: Node remembers a failed load, so the check after installing would still fail here.
 function missingDependencies() {
-  return Object.keys(optionalDependencies()).filter((name) => spawnSync(process.execPath, ['-e', `require(${JSON.stringify(name)})`], { cwd: ROOT, stdio: 'ignore', timeout: 20000 }).status !== 0);
+  return Object.keys(optionalDependencies()).filter((name) => {
+    const probe = name === '@moq/web-transport'
+      ? `try { require(require('node:path').join(process.cwd(), 'node_modules', '@moq', 'web-transport', 'napi.cjs')); process.exit(0) } catch { process.exit(1) }`
+      : `try { require(${JSON.stringify(name)}); process.exit(0) } catch { process.exit(1) }`;
+    return spawnSync(process.execPath, ['-e', probe], { cwd: ROOT, stdio: 'ignore', timeout: 20000 }).status !== 0;
+  });
 }
 
 // package-lock.json newer than the last install (an update brought new versions).

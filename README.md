@@ -45,7 +45,7 @@ Sunbridge 跑在你自己的电脑上（通常就是装 Sunshine 的那台），
 ### 网络与稳定
 
 - **WebRTC（UDP）传输**：画面和声音走 UDP，路上丢一个包只影响那一帧，不会像 TCP 那样卡住整条连接，经过 VPS / 跨运营商的线路也能跑满带宽；UDP 不通时自动改用 WebSocket。需要放通一个 UDP 端口，见[常见问题](#常见问题)。
-- **HTTP/3 + QUIC 入口**：访问设置可以为 HTTPS 入口开启独立的 HTTP/3/QUIC 端口。Sunbridge 通过 `Alt-Svc` 通知浏览器自动升级，HTTP/1.1、WebSocket 和 WebRTC 继续使用各自的回落路径。HTTP/3 依赖可选的 `@currentspace/http3`，在 Windows 上使用内置 WASM 运行时。
+- **HTTP/3 + QUIC 低延迟媒体**：访问设置可以为 HTTPS 入口开启独立的 HTTP/3/QUIC 端口。浏览器通过 WebTransport datagram 传输视频、音频和输入，视频帧带有小片段冗余，丢包时不会阻塞后续帧。HTTP/3 使用可选的 `@currentspace/http3`，WebTransport 使用可选的 `@moq/web-transport`，在 Windows 上均有可用运行时，WebRTC 和 WebSocket 仍可回落。
 - **两段自适应码率**：主机 → Bridge（丢包、FEC 无法恢复的帧）和 Bridge → 浏览器（排队延迟、积压、实际带宽）分别探测，取较低者作为目标，统计面板分开显示两段；设定的码率是上限，实际码率超出会被自动压回去。
 - **延迟有上限**：网络拥塞时按整帧丢弃并跳到下一个关键帧，画面只会短暂停顿，不会花屏，也不会越积越慢。
 - **断线自动重连**：网络切换、电脑休眠唤醒、服务重启后自动恢复；刷新页面可以一键回到正在进行的串流。
@@ -200,7 +200,7 @@ sunbridge/
 
 **怎么让 HTTP/3 / QUIC 生效？**
 
-在“访问设置”的入口卡片打开“HTTP/3（QUIC）”，填写一个没有被其他入口占用的端口并保存。该端口同时需要放行 UDP 和 TCP，证书使用当前配置的证书。浏览器先访问原来的 `https://` 地址，收到 `Alt-Svc` 后会自动尝试 `h3`；QUIC 不可达时浏览器继续使用 HTTPS。HTTP/3 优化的是网页、API 和控制面，视频和音频仍按 WebRTC（UDP）或 WebSocket 的媒体方案传输。
+在“访问设置”的入口卡片打开“HTTP/3（QUIC）”，填写一个没有被其他入口占用的端口并保存。HTTP/3 端口用于页面升级，WebTransport 媒体端口会自动使用下一个端口。需要同时放行 HTTP/3 端口的 TCP/UDP 和媒体端口的 UDP，证书使用当前配置的证书。浏览器先访问原来的 `https://` 地址，收到 `Alt-Svc` 后会自动尝试 `h3`，串流建立后优先用 WebTransport datagram 传输视频、音频和输入。QUIC 不可达时自动回落到 WebRTC 或 WebSocket。
 
 命令行部署可以设置 `SUNBRIDGE_HTTP3=1` 和可选的 `SUNBRIDGE_HTTP3_PORT`。通过反向代理使用时，需要在代理或负载均衡器上单独转发 QUIC/UDP，并把 HTTP/3 端口配置成外网可达端口。
 

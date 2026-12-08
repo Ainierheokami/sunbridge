@@ -870,7 +870,7 @@
     const shown = state.streamSession?.width ? state.streamSession : effectiveStream(state.streamHost);
     setText('#streamFooterResolution', shown.width + '×' + shown.height + ' / ' + shown.fps + ' fps');
     // Media channel (was a fixed "live control plane / live mode" label).
-    setText('#streamFooterTransport', bridge.isDemo ? t('app.modeDemo') : state.bridgeStats?.transport === 'webrtc' ? 'WebRTC' : state.bridgeStats ? 'WebSocket' : '—');
+    setText('#streamFooterTransport', bridge.isDemo ? t('app.modeDemo') : state.bridgeStats?.transport === 'quic' ? 'HTTP/3 QUIC' : state.bridgeStats?.transport === 'webrtc' ? 'WebRTC' : state.bridgeStats ? 'WebSocket' : '—');
     setText('#streamHint', t('session.pointerHint'));
     state.streamStatusRows = [
       [t('stats.rtsp'), rtspLabel, rtspState],
@@ -1351,7 +1351,7 @@
 
   const renderHud = () => {
     const hud = qs('#streamHud'); if (!hud) return;
-    if (!bridge.isDemo) setText('#streamFooterTransport', state.bridgeStats?.transport === 'webrtc' ? 'WebRTC' : state.bridgeStats ? 'WebSocket' : '—');
+    if (!bridge.isDemo) setText('#streamFooterTransport', state.bridgeStats?.transport === 'quic' ? 'HTTP/3 QUIC' : state.bridgeStats?.transport === 'webrtc' ? 'WebRTC' : state.bridgeStats ? 'WebSocket' : '—');
     const live = state.liveStats;
     hud.hidden = localStorage.getItem('sunbridge.setting.show-telemetry') === 'false' && !state.statsExpanded;
     setText('#hudFps', live ? fmt(live.fps) : '—');
@@ -1376,10 +1376,11 @@
       const kinds = [sync.capability.text && t('clipboard.kind.text'), sync.capability.image && t('clipboard.kind.image')].filter(Boolean).join(t('clipboard.kind.and'));
       return kinds + (sync.readBlocked ? ' · ' + t('clipboard.state.readBlocked') : '');
     };
-    // WebRTC (UDP) or WebSocket (TCP), and why not WebRTC when it isn't.
+    // QUIC/WebRTC/WebSocket path and its fallback reason.
     const transportText = () => {
       const bridgeSide = state.bridgeStats?.transport;
       const info = state.mediaTransportInfo;
+      if (bridgeSide === 'quic') return t('stats.transportQuic');
       if (bridgeSide === 'webrtc') return t('stats.transportWebrtc');
       if (info?.state === 'connecting') return t('stats.transportWebsocket') + ' · ' + t('stats.webrtcConnecting');
       const reason = info?.reason || state.bridgeStats?.webrtc?.reason;
@@ -1403,7 +1404,7 @@
         row(t('stats.codec'), live?.codec ? String(live.codec).replace(/^avc1\..*/, 'H.264').replace(/^(hev1|hvc1)\..*/, 'HEVC').replace(/^av01\..*/, 'AV1') + ' · ' + t('stats.decoder.' + (live.hardware === true ? 'hardware' : live.hardware === false ? 'software' : 'auto')) : '—', live?.hardware === false ? 'warn' : ''),
         row(t('stats.negotiation'), negotiationText(state.bridgeStats?.codecNegotiation)),
         row(t('stats.clipboard'), clipboardText(), state.clipboardSync?.state.readBlocked ? 'warn' : ''),
-        row(t('stats.mediaTransport'), transportText(), state.bridgeStats?.transport === 'webrtc' ? '' : 'warn'),
+        row(t('stats.mediaTransport'), transportText(), ['quic', 'webrtc'].includes(state.bridgeStats?.transport) ? '' : 'warn'),
         state.bridgeStats?.transport === 'webrtc' && state.bridgeStats.webrtc?.fecPercent ? row(t('stats.fecRecovered'), String(state.rtcRecovered || 0) + ' · ' + t('stats.fecPercent', { percent: state.bridgeStats.webrtc.fecPercent })) : '',
         row(t('stats.transport'), state.bridgeStats ? (state.bridgeStats.frameTransport ? t('stats.transportFrames', { fec: state.bridgeStats.fecPercent ?? '—' }) : t('stats.transportPackets')) + (state.bridgeStats.audioPacketMs ? ' · ' + t('stats.audioPackets', { ms: state.bridgeStats.audioPacketMs }) : '') : '—'),
         row(t('stats.decodeQueue'), live ? String(live.decodeQueue) + (live.backlogResets ? ' · ' + t('stats.backlogResets', { count: live.backlogResets }) : '') : '—', live?.decodeQueue > 2 || live?.backlogResets ? 'warn' : ''),

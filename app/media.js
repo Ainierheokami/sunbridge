@@ -1755,9 +1755,9 @@
   // a fresh one. Binary messages arrive as the audio envelopes alone, with event.meta = { bytes, receivedAt,
   // arrivedAt } describing the whole message as the worker received it.
   // audio = { sessionId, group }: audio gets a socket of its own in the worker (see media-worker.js).
-  // webrtc: false keeps media on the WebSocket; otherwise it moves to WebRTC DataChannels when the bridge
-  // offers them (media-ready), and back if they fail. callbacks.onTransport({ state, reason }) follows it.
-  function createWorkerSocket(url, protocol, canvas, { workerUrl = 'media-worker.js', video = {}, audio = null, webrtc = true, callbacks = {} } = {}) {
+  // transport = 'quic' uses browser WebTransport datagrams; WebSocket remains the compatibility path.
+  // webrtc: false keeps QUIC media on its own datagrams instead of negotiating a second UDP path.
+  function createWorkerSocket(url, protocol, canvas, { workerUrl = 'media-worker.js', video = {}, audio = null, webrtc = true, transport: networkTransport = 'websocket', callbacks = {} } = {}) {
     const worker = new Worker(workerUrl);
     const offscreen = canvas.transferControlToOffscreen();
     canvas.dataset.transferred = 'true';
@@ -2007,7 +2007,7 @@
     };
     // The worker script failed to load or crashed: report it like a dropped socket.
     worker.onerror = () => { socket.onerror?.({}); closed({ code: 1006, reason: 'media worker failed', wasClean: false }); };
-    worker.postMessage({ type: 'open', url, protocol, canvas: offscreen, video, audio: audio ? { url, ...audio } : null }, [offscreen]);
+    worker.postMessage({ type: 'open', url, protocol, transport: networkTransport, canvas: offscreen, video, audio: audio ? { url, ...audio } : null }, [offscreen]);
     const pipeline = {
       worker: true,
       get state() { return stats.state; },

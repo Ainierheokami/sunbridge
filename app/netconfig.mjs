@@ -1,7 +1,7 @@
 // Network settings: where the bridge listens and who may reach it. Edited in the web UI (Settings → Access),
 // stored in <data>/config.json:
 //   { version: 2,
-//     entrypoints: [{ id, name, bind, port, https, http3: { enabled, port }, proxy: { enabled, trusted: [ip | cidr] } }],
+//     entrypoints: [{ id, name, bind, port, https, http3: { enabled, port, mediaPort }, proxy: { enabled, trusted: [ip | cidr] } }],
 //     allowedHosts: ["example.com", "b.example.com:8443", "*.example.net"],   // empty: any address
 //     allowedOrigins: [...], certificateNames: [...], extraCertificates: [{ cert, key }],   // carried over from v1
 //     webrtc: { enabled, port, publicAddress, fecPercent }, idle: { inputMinutes, viewerMinutes, maxMinutes } }
@@ -20,7 +20,7 @@ import { RTC_FEC_MAX_PERCENT } from './webrtc.mjs';
 export const DEFAULT_WEBRTC_FEC_PERCENT = 20;
 
 export const DEFAULT_PORT = 8091;
-export const DEFAULT_ENTRYPOINT = Object.freeze({ id: 'main', name: '', bind: '0.0.0.0', port: DEFAULT_PORT, https: true, http3: { enabled: false, port: null }, proxy: { enabled: false, trusted: [] } });
+export const DEFAULT_ENTRYPOINT = Object.freeze({ id: 'main', name: '', bind: '0.0.0.0', port: DEFAULT_PORT, https: true, http3: { enabled: false, port: null, mediaPort: null }, proxy: { enabled: false, trusted: [] } });
 const MAX_ENTRYPOINTS = 8;
 const MAX_HOSTS = 64;
 const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -48,7 +48,7 @@ export function migrateConfig(old) {
     version: 2,
     entrypoints: [{
       id: 'main', name: '', bind, port: Number(old.port) || DEFAULT_PORT, https,
-      http3: { enabled: false, port: null },
+      http3: { enabled: false, port: null, mediaPort: null },
       proxy: { enabled: old.trustProxy === true, trusted: Array.isArray(old.trustedProxies) && old.trustedProxies.length ? old.trustedProxies : (old.trustProxy ? ['127.0.0.1', '::1'] : []) },
     }],
     allowedHosts: [],
@@ -85,7 +85,7 @@ export function environmentEntrypoint(env = process.env) {
   return {
     id: 'env', name: 'environment', bind, port: Number(env.SUNBRIDGE_PORT || env.PORT) || DEFAULT_PORT,
     https,
-    http3: { enabled: https && http3Enabled, port: Number.isInteger(http3Port) ? http3Port : null },
+    http3: { enabled: https && http3Enabled, port: Number.isInteger(http3Port) ? http3Port : null, mediaPort: null },
     proxy: { enabled: proxy, trusted: list(env.SUNBRIDGE_TRUSTED_PROXIES).length ? list(env.SUNBRIDGE_TRUSTED_PROXIES) : ['127.0.0.1', '::1'] },
   };
 }
@@ -175,21 +175,25 @@ export function validateConfig(input, { lenient = false } = {}) {
     const http3Source = raw?.http3 && typeof raw.http3 === 'object' ? raw.http3 : {};
     const http3Enabled = http3Source.enabled === true;
     const http3Port = http3Source.port == null || http3Source.port === '' ? null : Number(http3Source.port);
+    const http3MediaPort = http3Source.mediaPort == null || http3Source.mediaPort === '' ? null : Number(http3Source.mediaPort);
     if (http3Enabled && raw?.https === false) { fail(`${label}：HTTP/3 需要启用 HTTPS`); if (lenient) continue; }
     if (http3Port !== null && (!Number.isInteger(http3Port) || http3Port < 1 || http3Port > 65535)) { fail(`${label}：HTTP/3 端口必须是 1 到 65535`); if (lenient) continue; }
+    if (http3MediaPort !== null && (!Number.isInteger(http3MediaPort) || http3MediaPort < 1 || http3MediaPort > 65535)) { fail(`${label}：QUIC 媒体端口必须是 1 到 65535`); if (lenient) continue; }
     if (http3Enabled && (http3Port || port + 1) > 65535) { fail(`${label}：HTTP/3 默认端口超出范围，请手动指定端口`); if (lenient) continue; }
+    if (http3Enabled && (http3MediaPort || (http3Port || port + 1) + 1) > 65535) { fail(`${label}：QUIC 媒体默认端口超出范围，请手动指定端口`); if (lenient) continue; }
     const trusted = [...new Set((Array.isArray(raw?.proxy?.trusted) ? raw.proxy.trusted : []).map((item) => String(item).trim()).filter(Boolean))].slice(0, 32);
     try { makeAddressMatcher(trusted); } catch (error) { fail(`${label}：${error.message}`); if (lenient) trusted.length = 0; }
     if (proxyEnabled && !trusted.length) fail(`${label}：启用反向代理时至少要填一个代理地址`);
-    entrypoints.push({ id, name: String(raw?.name || '').trim().slice(0, 40), bind, port, https: raw?.https !== false, http3: { enabled: http3Enabled, port: http3Port }, proxy: { enabled: proxyEnabled, trusted } });
+    entrypoints.push({ id, name: String(raw?.name || '').trim().slice(0, 40), bind, port, https: raw?.https !== false, http3: { enabled: http3Enabled, port: http3Port, mediaPort: http3MediaPort }, proxy: { enabled: proxyEnabled, trusted } });
     if (http3Enabled && (http3Port || port + 1) === port) fail(`${label}：HTTP/3 端口不能与 HTTPS 入口端口相同`);
+    if (http3Enabled && http3MediaPort !== null && (http3MediaPort === (http3Port || port + 1) || http3MediaPort === port)) fail(`${label}：QUIC 媒体端口不能与其他入口端口相同`);
   }
   // Two entrypoints cannot share a port when either listens on all addresses (or both on the same one).
   for (let a = 0; a < entrypoints.length; a += 1) {
     for (let b = a + 1; b < entrypoints.length; b += 1) {
       const x = entrypoints[a]; const y = entrypoints[b];
       const wildcard = (bind) => bind === '0.0.0.0' || bind === '::';
-      const ports = (entry) => [entry.port, ...(entry.http3.enabled ? [entry.http3.port || entry.port + 1] : [])];
+      const ports = (entry) => [entry.port, ...(entry.http3.enabled ? [entry.http3.port || entry.port + 1, entry.http3.mediaPort || (entry.http3.port || entry.port + 1) + 1] : [])];
       const shared = ports(x).find((port) => ports(y).includes(port));
       if (shared && (x.bind === y.bind || wildcard(x.bind) || wildcard(y.bind))) fail(`入口 ${a + 1} 和入口 ${b + 1} 使用了同一个端口 ${shared}`);
     }

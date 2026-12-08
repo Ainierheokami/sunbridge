@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { URL } from 'node:url';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { ControlStream, encodeBrowserInput } from './control.mjs';
 import { createAuth } from './auth.mjs';
 import { createLog, LOG_CATEGORIES } from './log.mjs';
@@ -29,13 +30,18 @@ import tls from 'node:tls';
 // The browser's media code (RTP / FEC / frame assembly) also runs here: the bridge assembles video frames itself.
 await import('./media.js');
 const Media = globalThis.SunbridgeMedia;
+const require = createRequire(import.meta.url);
 
 // Node does not ship an HTTP/3 server. Sunbridge keeps the QUIC implementation optional so
 // installations that only need HTTPS/WebSocket do not depend on a native addon or WASM runtime.
-let http3FactoryPromise = null;
-async function loadHttp3Factory() {
-  http3FactoryPromise ||= import('@currentspace/http3/node').then((module) => module.createNodeServerFactory);
-  return http3FactoryPromise;
+let http3ModulePromise = null;
+async function loadHttp3Modules() {
+  http3ModulePromise ||= Promise.all([import('@currentspace/http3'), import('@currentspace/http3/node')]).then(([http3, node]) => {
+    let webtransport = null;
+    try { webtransport = require(path.join(ROOT, 'node_modules', '@moq', 'web-transport', 'napi.cjs')); } catch { /* optional platform package */ }
+    return { http3, node, webtransport };
+  });
+  return http3ModulePromise;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -73,6 +79,10 @@ const MEDIA_EVENT_THROTTLE_MS = 250;
 const SESSION_EVENT_HEARTBEAT_MS = 15000;
 const MEDIA_GATEWAY_PATH = '/api/bridge/media';
 const MEDIA_GATEWAY_PROTOCOL = 'sunbridge-media-v1';
+const QUIC_MEDIA_GATEWAY_PROTOCOL = 'sunbridge-media-quic-v1';
+const QUIC_DATAGRAM_JSON = 1;
+const QUIC_DATAGRAM_VIDEO = 2;
+const QUIC_DATAGRAM_AUDIO = 3;
 const MEDIA_GATEWAY_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MEDIA_STREAM_IDS = { video: 1, audio: 2, control: 3, videoFrame: 4 };
 const AUDIO_FEC_PAYLOAD_TYPE = 127;
@@ -132,6 +142,14 @@ function http3Port(entry) {
   if (!entry?.http3?.enabled) return null;
   const port = entry.http3.port || Number(entry.port) + 1;
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+function http3MediaPort(entry) {
+  const port = http3Port(entry);
+  if (!port) return null;
+  const configured = entry?.http3?.mediaPort;
+  const mediaPort = configured || port + 1;
+  return Number.isInteger(mediaPort) && mediaPort >= 1 && mediaPort <= 65535 ? mediaPort : null;
 }
 
 const MIME_TYPES = {
@@ -500,7 +518,25 @@ let activeSession = null;
 let sessionRuntime = null;
 const sessionEventClients = new Set();
 const mediaGatewayClients = new Set();
+const quicTickets = new Map();
 let sessionEventHeartbeat = null;
+
+function issueQuicTicket(request) {
+  const login = auth.sessionFor(request);
+  if (!login) return null;
+  const token = crypto.randomBytes(24).toString('base64url');
+  quicTickets.set(token, { sessionId: login.id, entryId: request.sunbridgeEntry?.id || null, canResume: !activeSession || auth.allows(request, 'resume', activeSession.id), expiresAt: Date.now() + 60 * 1000 });
+  for (const [key, item] of quicTickets) if (item.expiresAt <= Date.now()) quicTickets.delete(key);
+  return token;
+}
+
+function consumeQuicTicket(token, entryId) {
+  const key = String(token || '');
+  const item = quicTickets.get(key);
+  if (!item || item.expiresAt <= Date.now() || item.entryId !== entryId) return null;
+  quicTickets.delete(key);
+  return item;
+}
 
 function persistHosts() {
   saveJson(HOSTS_FILE, hosts);
@@ -1901,7 +1937,179 @@ function writeUpgradeError(socket, statusCode, message) {
 }
 
 function isAllowedMediaOrigin(request) {
-  return auth.isSameOrigin(request);
+  if (auth.isSameOrigin(request)) return true;
+  // WebTransport is advertised on the QUIC port, while the page origin keeps the
+  // regular HTTPS port. Same-host origins are valid for this authenticated gateway.
+  if (!request.sunbridgeEntry?.http3?.enabled) return false;
+  try {
+    const origin = new URL(String(request.headers.origin || ''));
+    const host = parseHost(auth.effectiveHost(request)).name.replace(/^\[|\]$/g, '');
+    return origin.protocol === 'https:' && origin.hostname === host;
+  } catch {
+    return false;
+  }
+}
+
+class QuicMediaGatewayClient {
+  constructor(stream, session, mediaSession) {
+    this.stream = stream;
+    this.quicSession = session;
+    this.session = mediaSession;
+    this.transport = 'quic';
+    this.closed = false;
+    this.closeNotified = false;
+    this.wantsAudio = true;
+    this.wantsVideo = true;
+    this.wantsFrames = true;
+    this.group = null;
+    this.hostHeader = null;
+    this.sentBytes = 0;
+    this.sentKbps = null;
+    this.rateSample = null;
+    this.feedback = null;
+    this.pendingBytes = 0;
+    this.videoSequence = 0;
+    this.fecPercent = DEFAULT_WEBRTC_FEC_PERCENT;
+    this.lastKeyframe = null;
+    this.skipToKeyframe = false;
+    this.keyframeRetryTimer = null;
+    this.datagramWriter = typeof session.sendDatagram === 'function' ? null : session.datagrams?.writable?.getWriter?.() || null;
+    this._onDatagram = (data) => this.handleDatagram(data);
+    if (typeof session.on === 'function') session.on('datagram', this._onDatagram);
+    if (typeof session.once === 'function') session.once('close', () => this.cleanup());
+    else if (session.closed?.then) session.closed.then(() => this.cleanup());
+    if (stream?.once) {
+      stream.once('close', () => this.cleanup());
+      stream.once('error', () => this.cleanup());
+    }
+  }
+
+  sendDatagram(type, payload) {
+    if (this.closed || (typeof this.quicSession.closed !== 'function' && this.quicSession.closed)) return false;
+    const body = Buffer.concat([Buffer.from([type]), toBuffer(payload)]);
+    try {
+      if (typeof this.quicSession.sendDatagram === 'function') return this.quicSession.sendDatagram(body);
+      if (!this.datagramWriter) return false;
+      void this.datagramWriter.write(body).catch(() => this.cleanup());
+      return true;
+    } catch {
+      this.cleanup();
+      return false;
+    }
+  }
+
+  sendJson(value) {
+    const body = Buffer.from(JSON.stringify(value), 'utf8');
+    return body.length <= 1150 && this.sendDatagram(QUIC_DATAGRAM_JSON, body);
+  }
+
+  mediaBacklogBytes() {
+    return this.pendingBytes;
+  }
+
+  queueMedia(envelope) {
+    if (this.closed) return false;
+    const body = toBuffer(envelope);
+    if (body[5] === MEDIA_STREAM_IDS.audio) {
+      if (body.length > 1150 || !this.sendDatagram(QUIC_DATAGRAM_AUDIO, body)) { this.cleanup(); return false; }
+      this.sentBytes += body.length;
+      return true;
+    }
+    this.videoSequence = (this.videoSequence + 1) >>> 0;
+    const fragments = fragmentFrame(this.videoSequence, body, this.fecPercent);
+    for (const fragment of fragments) {
+      if (!this.sendDatagram(QUIC_DATAGRAM_VIDEO, fragment)) { this.cleanup(); return false; }
+    }
+    this.sentBytes += body.length;
+    return true;
+  }
+
+  handleDatagram(data) {
+    if (this.closed) return;
+    const body = toBuffer(data);
+    if (!body.length || body[0] !== QUIC_DATAGRAM_JSON) return;
+    this.handleText(body.subarray(1).toString('utf8'));
+  }
+
+  handleText(text) {
+    try {
+      const message = JSON.parse(text);
+      if (message?.type === 'subscribe' && message.sessionId && message.sessionId !== this.session.id) {
+        this.close(1008, 'session mismatch');
+      } else if (message?.type === 'subscribe') {
+        this.wantsFrames = message.frames === true;
+        this.wantsAudio = message.audio !== false;
+        this.wantsVideo = message.video !== false;
+        this.group = typeof message.group === 'string' ? message.group.slice(0, 64) : null;
+        if (this.wantsFrames && this.wantsVideo) {
+          this.skipToKeyframe = true;
+          this.armKeyframeRetry();
+        }
+      } else if (message?.type === 'input') {
+        handleBrowserInput(this.session, message);
+      } else if (message?.type === 'switch-codec') {
+        switchVideoCodec(this.session, message.codecs);
+      } else if (message?.type === 'request-idr') {
+        requestIdrFrame(this.session);
+      } else if (message?.type === 'feedback') {
+        this.feedback = {
+          at: Date.now(),
+          queueDelayMs: Math.max(0, Math.min(60000, Number(message.queueDelayMs) || 0)),
+          receivedKbps: Math.max(0, Number(message.receivedKbps) || 0),
+          lostFrames: Number(message.lostFrames) || 0,
+        };
+        if (!this.draining && this.feedback.queueDelayMs > DRAIN_ENTER_MS + this.keyframeGrace().delayMs) this.draining = Date.now();
+        else if (this.draining && this.feedback.queueDelayMs < DRAIN_EXIT_MS) stopDraining(this);
+      } else if (message?.type === 'ping') {
+        this.sendJson({ type: 'pong', id: message.id ?? null, t: message.t ?? null });
+      }
+    } catch { /* malformed datagrams are dropped */ }
+  }
+
+  keyframeGrace() {
+    const last = this.lastKeyframe;
+    if (!last || Date.now() - last.at > KEYFRAME_GRACE_MS) return { bytes: 0, delayMs: 0 };
+    const kbps = this.feedback?.receivedKbps || 0;
+    return { bytes: last.bytes, delayMs: kbps > 0 ? Math.min(KEYFRAME_GRACE_MAX_DELAY_MS, (last.bytes * 8) / kbps) : KEYFRAME_GRACE_MAX_DELAY_MS };
+  }
+
+  armKeyframeRetry() {
+    if (this.keyframeRetryTimer || !this.skipToKeyframe || this.closed) return;
+    const retry = () => {
+      this.keyframeRetryTimer = null;
+      if (this.closed || !this.skipToKeyframe || activeSession !== this.session) return;
+      if (!this.draining) requestIdrFrame(this.session);
+      this.keyframeRetryTimer = setTimeout(retry, 1000);
+      this.keyframeRetryTimer.unref?.();
+    };
+    retry();
+  }
+
+  clearKeyframeRetry() {
+    clearTimeout(this.keyframeRetryTimer);
+    this.keyframeRetryTimer = null;
+  }
+
+  close(code = 1000, reason = '') {
+    if (this.closed) return;
+    this.sendJson({ type: 'media-closed', code, reason: String(reason || '').slice(0, 120) });
+    this.closed = true;
+    try {
+      if (this.stream?.close) this.stream.close();
+      else this.quicSession.close?.(Number(code) || 0, String(reason || '').slice(0, 120));
+    } catch { /* already closed */ }
+    this.cleanup();
+  }
+
+  cleanup() {
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    this.closed = true;
+    this.clearKeyframeRetry();
+    this.quicSession.removeListener?.('datagram', this._onDatagram);
+    try { this.datagramWriter?.releaseLock?.(); } catch { /* already released */ }
+    removeMediaGatewayClient(this);
+  }
 }
 
 class MediaGatewayClient {
@@ -2414,7 +2622,7 @@ function sendMediaStats() {
       drainEpisodes: client.drainEpisodes || 0,
       queuedBytes: client.mediaBacklogBytes(),
       // 'webrtc' once both DataChannels are open, else 'websocket'; webrtc: why not (when it isn't).
-      transport: client.rtc?.ready ? 'webrtc' : 'websocket',
+      transport: client.transport || (client.rtc?.ready ? 'webrtc' : 'websocket'),
       webrtc: client.rtcStatus,
       width: session?.width ?? null,
       height: session?.height ?? null,
@@ -2458,7 +2666,7 @@ function closeSignedOutClients() {
     LOG.warn('auth', 'stream-signed-out', '登录已失效，已断开该浏览器的串流');
     client.close(4401, 'Login required');
     client.cleanup();
-    setTimeout(() => client.socket.destroy(), 1000).unref?.();
+    if (client.socket) setTimeout(() => client.socket.destroy(), 1000).unref?.();
   }
 }
 setInterval(closeSignedOutClients, AUTH_RECHECK_MS).unref();
@@ -2508,6 +2716,60 @@ function acceptMediaGateway(request, socket, head) {
   updateMediaGatewayState(activeSession, 'connected', { connectedAt: activeSession.transport.media.gateway?.connectedAt || new Date().toISOString(), lastError: null });
   client.sendJson({ type: 'media-ready', protocol: MEDIA_GATEWAY_PROTOCOL, sessionId: activeSession.id, webrtc: rtcSupport(webrtcSettings()) });
   if (head?.length) client.handleData(head);
+}
+
+function acceptQuicMediaGateway(request, stream) {
+  const reject = (status, text) => stream.respondWithBody({ ':status': status, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }, text);
+  const refused = gate(request);
+  if (refused) {
+    reject(refused.status, refused.text);
+    return;
+  }
+  if (!isAllowedMediaOrigin(request)) {
+    reject(403, 'Origin not allowed');
+    return;
+  }
+  if (!auth.sessionFor(request)) {
+    reject(401, 'Login required');
+    return;
+  }
+  if (activeSession && !auth.allows(request, 'resume', activeSession.id)) {
+    reject(403, 'Two-step verification required');
+    return;
+  }
+  if (!activeSession) {
+    reject(409, 'No active stream session');
+    return;
+  }
+  const client = new QuicMediaGatewayClient(stream, stream.session, activeSession);
+  client.authSessionId = auth.sessionFor(request)?.id || null;
+  client.hostHeader = auth.effectiveHost(request) || '';
+  stream.respond({ ':status': 200, 'sec-webtransport-http3-draft': 'draft02' });
+  mediaGatewayClients.add(client);
+  mediaStatsTimer ||= setInterval(sendMediaStats, MEDIA_STATS_INTERVAL_MS);
+  updateMediaGatewayState(activeSession, 'connected', { connectedAt: activeSession.transport.media.gateway?.connectedAt || new Date().toISOString(), lastError: null });
+  client.sendJson({ type: 'media-ready', protocol: QUIC_MEDIA_GATEWAY_PROTOCOL, sessionId: activeSession.id, transport: 'quic', webrtc: { available: false, reason: 'quic' } });
+}
+
+async function acceptNativeWebTransport(entry, request) {
+  let parsed;
+  try { parsed = new URL(await request.url); } catch { await request.reject(400); return; }
+  if (parsed.pathname !== MEDIA_GATEWAY_PATH) { await request.reject(404); return; }
+  const ticket = consumeQuicTicket(parsed.searchParams.get('ticket'), entry.id);
+  if (!ticket || !auth.sessionActive(ticket.sessionId)) { await request.reject(401); return; }
+  if (!hostAllowed(netConfig.allowedHosts, parsed.host, 443)) { await request.reject(421); return; }
+  if (!activeSession) { await request.reject(409); return; }
+  if (parsed.searchParams.get('sessionId') && parsed.searchParams.get('sessionId') !== activeSession.id) { await request.reject(409); return; }
+  if (ticket.canResume === false) { await request.reject(403); return; }
+  let session;
+  try { session = await request.ok(); } catch { return; }
+  const client = new QuicMediaGatewayClient(null, session, activeSession);
+  client.authSessionId = ticket.sessionId;
+  client.hostHeader = parsed.host;
+  mediaGatewayClients.add(client);
+  mediaStatsTimer ||= setInterval(sendMediaStats, MEDIA_STATS_INTERVAL_MS);
+  updateMediaGatewayState(activeSession, 'connected', { connectedAt: activeSession.transport.media.gateway?.connectedAt || new Date().toISOString(), lastError: null });
+  client.sendJson({ type: 'media-ready', protocol: QUIC_MEDIA_GATEWAY_PROTOCOL, sessionId: activeSession.id, transport: 'quic', webrtc: { available: false, reason: 'quic' } });
 }
 
 // Sunshine answers each RTSP request and then closes the TCP connection (its responses carry no
@@ -3222,11 +3484,12 @@ async function diagnoseHost(host) {
 
   // The bridge
   const listening = [...listeners.values()];
-  const failedEntries = listening.filter((item) => item.state !== 'listening' || (item.http3?.enabled && item.http3.state !== 'listening'));
+  const failedEntries = listening.filter((item) => item.state !== 'listening' || (item.http3?.enabled && (item.http3.state !== 'listening' || item.http3.mediaState !== 'listening')));
   const entryDetails = failedEntries.map((item) => {
     const main = item.state !== 'listening' ? `${entryLabel(item.entry)}（${item.error || item.state}）` : null;
     const h3 = item.http3?.enabled && item.http3.state !== 'listening' ? `${entryLabel(item.entry)} HTTP/3（${item.http3.error || item.http3.state}）` : null;
-    return [main, h3].filter(Boolean).join('，');
+    const media = item.http3?.enabled && item.http3.mediaState !== 'listening' ? `${entryLabel(item.entry)} QUIC 媒体（${item.http3.mediaError || item.http3.mediaState}）` : null;
+    return [main, h3, media].filter(Boolean).join('，');
   });
   add('bridge.entrypoints', 'bridge', failedEntries.length ? 'warn' : 'ok', failedEntries.length ? `入口未启动：${entryDetails.join('；')}` : `${listening.length} 个入口在监听：${listening.map((item) => entryLabel(item.entry)).join('；')}`);
   const settings = webrtcSettings();
@@ -3952,9 +4215,10 @@ function applySecurityHeaders(request, response) {
   // Everything is served from this origin: no inline or third-party script, no framing. 'self' is spelled
   // out for the media WebSocket too, since older Safari does not let 'self' cover ws(s)://.
   const host = String(request.headers.host || '').replace(/[^\w.:[\]-]/g, '');
+  const quicOrigin = advertisedHttp3Port && host ? `https://${host.replace(/:\d+$/, '')}:${advertisedHttp3Port}` : null;
   response.setHeader('Content-Security-Policy', [
     "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:",
-    `connect-src 'self'${host ? ` ${secure ? 'wss' : 'ws'}://${host}` : ''}`, "worker-src 'self' blob:", "object-src 'none'",
+    `connect-src 'self'${host ? ` ${secure ? 'wss' : 'ws'}://${host}` : ''}${quicOrigin ? ` ${quicOrigin}` : ''}`, "worker-src 'self' blob:", "object-src 'none'",
     "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
   ].join('; '));
   if (request.sunbridgeEntry?.proxy?.enabled && !secure) warnPlainProxyRequest(request);
@@ -4100,7 +4364,11 @@ async function handleApi(request, response, pathname) {
     return;
   }
   if (pathname === '/api/bridge/health' && request.method === 'GET') {
-    jsonResponse(response, 200, { ok: true, mode: 'live', version: VERSION, clientId: identity.uniqueId, uptime: process.uptime(), dataDir: DATA_DIR });
+    const entryState = listeners.get(request.sunbridgeEntry?.id);
+    jsonResponse(response, 200, {
+      ok: true, mode: 'live', version: VERSION, clientId: identity.uniqueId, uptime: process.uptime(), dataDir: DATA_DIR,
+      quic: { available: entryState?.http3?.mediaState === 'listening', port: entryState?.http3?.port || null, mediaPort: entryState?.http3?.mediaPort || null, path: MEDIA_GATEWAY_PATH, ticket: issueQuicTicket(request) },
+    });
     return;
   }
   if (pathname === '/api/bridge/session' && request.method === 'GET') {
@@ -4425,7 +4693,7 @@ function networkSnapshot(request) {
         state: state?.state || 'stopped',
         error: state?.error || null,
         urls: entrypointUrls(entry),
-        http3: { enabled: Boolean(entry.http3?.enabled), port: http3Port(entry), state: state?.http3?.state || (entry.http3?.enabled ? 'stopped' : 'disabled'), error: state?.http3?.error || null },
+        http3: { enabled: Boolean(entry.http3?.enabled), port: http3Port(entry), mediaPort: http3MediaPort(entry), state: state?.http3?.state || (entry.http3?.enabled ? 'stopped' : 'disabled'), error: state?.http3?.error || null, mediaState: state?.http3?.mediaState || (entry.http3?.enabled ? 'stopped' : 'disabled'), mediaError: state?.http3?.mediaError || null },
       };
     }),
     current: {
@@ -4556,8 +4824,8 @@ async function handleSettingsApi(request, response, pathname, body) {
     const { config, errors } = validateConfig({ ...netConfig, entrypoints: body.config?.entrypoints, allowedHosts: body.config?.allowedHosts });
     if (errors.length) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: errors.join('；'), errors }); return; }
     for (const entry of config.entrypoints) {
-      for (const port of [entry.port, http3Port(entry)].filter(Boolean)) {
-        const available = await portAvailable(entry.bind, port, { udp: port === http3Port(entry) });
+      for (const port of [entry.port, http3Port(entry), http3MediaPort(entry)].filter(Boolean)) {
+        const available = await portAvailable(entry.bind, port, { udp: port === http3Port(entry) || port === http3MediaPort(entry) });
         if (available !== true) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: `${entry.name || entry.bind}:${port}：${available}` }); return; }
       }
     }
@@ -4661,7 +4929,11 @@ function gate(request) {
     return { status: 403, text: 'Forbidden: only the configured reverse proxy may connect to this entrypoint.\n' };
   }
   const host = auth.effectiveHost(request);
-  if (!hostAllowed(netConfig.allowedHosts, host, auth.isSecureRequest(request) ? 443 : 80)) {
+  let allowed = hostAllowed(netConfig.allowedHosts, host, auth.isSecureRequest(request) ? 443 : 80);
+  if (!allowed && request.sunbridgeEntry?.http3?.enabled && request.headers.origin) {
+    try { allowed = hostAllowed(netConfig.allowedHosts, new URL(request.headers.origin).host, 443); } catch { /* malformed Origin remains refused */ }
+  }
+  if (!allowed) {
     LOG.warn('access', 'host-not-allowed', `拒绝访问：地址 ${host || '（空）'} 不在允许的地址列表里`, requestFields(request), `host:${host}:${auth.clientIp(request)}`);
     return { status: 421, text: `This address (${host}) is not allowed. Add it in Settings → Access on the bridge.\n此地址未被允许访问，请在 Sunbridge 的“访问设置”里添加。\n` };
   }
@@ -4748,9 +5020,51 @@ const handleUpgrade = (request, socket, head) => {
 // HTTP/3 uses a second port because the existing TCP front listener owns the HTTPS port.
 const listeners = new Map(); // entry id -> { entry, key, state, error, server, http3, sockets, isTrustedProxy }
 
+function webTransportBindAddress(bind, port) {
+  return String(bind).includes(':') ? `[${bind}]:${port}` : `${bind}:${port}`;
+}
+
+async function openNativeWebTransportListener(entry, state, webtransport) {
+  const port = http3MediaPort(entry);
+  state.http3.mediaPort = port;
+  state.http3.mediaState = 'starting';
+  if (!port) {
+    state.http3.mediaState = 'error';
+    state.http3.mediaError = 'QUIC 媒体端口无效';
+    return;
+  }
+  try {
+    const tlsOptions = http3TlsOptions();
+    const server = webtransport.NapiServer.bind(webTransportBindAddress(entry.bind, port), Buffer.from(tlsOptions.cert), Buffer.from(tlsOptions.key));
+    state.http3.mediaServer = server;
+    state.http3.mediaState = 'listening';
+    LOG.info('system', 'quic-media-listening', `WebTransport 媒体入口已启动：${entryLabel(entry)}（UDP ${port}）`);
+    const acceptLoop = async () => {
+      try {
+        for (;;) {
+          const request = await server.accept();
+          if (!request) break;
+          void acceptNativeWebTransport(entry, request).catch((error) => LOG.warn('system', 'quic-media-request', `WebTransport 请求失败：${safeError(error)}`));
+        }
+      } catch (error) {
+        if (state.http3.mediaState === 'listening') {
+          state.http3.mediaState = 'error';
+          state.http3.mediaError = safeError(error);
+          LOG.warn('system', 'quic-media-error', `WebTransport 媒体入口异常：${entryLabel(entry)}：${state.http3.mediaError}`);
+        }
+      }
+    };
+    state.http3.mediaAcceptLoop = acceptLoop();
+  } catch (error) {
+    state.http3.mediaState = 'error';
+    state.http3.mediaError = safeError(error);
+    LOG.warn('system', 'quic-media-unavailable', `WebTransport 媒体入口未启动：${entryLabel(entry)}：${state.http3.mediaError}`);
+  }
+}
+
 async function openHttp3Listener(entry, state, onRequest, onUpgrade) {
   const port = http3Port(entry);
-  state.http3 = { enabled: true, port, state: 'starting', error: null, server: null };
+  state.http3 = { enabled: true, port, mediaPort: http3MediaPort(entry), state: 'starting', error: null, mediaState: 'starting', mediaError: null, server: null, mediaServer: null };
   if (!port) {
     state.http3.state = 'error';
     state.http3.error = 'HTTP/3 端口无效';
@@ -4763,16 +5077,29 @@ async function openHttp3Listener(entry, state, onRequest, onUpgrade) {
     return;
   }
   try {
-    const createNodeServerFactory = await loadHttp3Factory();
-    const createServer = createNodeServerFactory({
+    const { http3, node, webtransport } = await loadHttp3Modules();
+    const options = {
       ...http3TlsOptions(),
       allowHTTP1: true,
       altSvc: false,
       runtimeMode: 'auto',
       fallbackPolicy: 'warn-and-fallback',
       maxBufferedRequestBytes: 1024 * 1024,
+      enableDatagrams: true,
+    };
+    const server = http3.createSecureServer(options, (stream, headers, flags) => {
+      const request = new node.Http3IncomingMessage(stream, headers, flags);
+      request.sunbridgeEntry = entry;
+      let requestPath = String(headers[':path'] || '/');
+      try { requestPath = new URL(requestPath, 'https://localhost').pathname; } catch { /* malformed path is handled by the regular request path */ }
+      if (headers[':method'] === 'CONNECT' && headers[':protocol'] === 'webtransport' && requestPath === MEDIA_GATEWAY_PATH) {
+        acceptQuicMediaGateway(request, stream);
+        return;
+      }
+      const response = new node.Http3ServerResponse(request);
+      void handleRequest(request, response);
     });
-    const server = createServer(onRequest);
+    server.on('request', onRequest);
     state.http3.server = server;
     server.on('upgrade', onUpgrade);
     server.on('runtime', (info) => LOG.info('system', 'http3-runtime', `HTTP/3 运行时：${entryLabel(entry)} · ${info?.mode || info?.selectedMode || 'unknown'}`, { entry: entry.id, runtime: info }));
@@ -4793,6 +5120,7 @@ async function openHttp3Listener(entry, state, onRequest, onUpgrade) {
       });
       try { server.listen(port, entry.bind); } catch (error) { reject(error); }
     });
+    await openNativeWebTransportListener(entry, state, webtransport);
   } catch (error) {
     state.http3.state = 'error';
     state.http3.error ||= safeError(error);
@@ -4840,7 +5168,7 @@ async function openListener(entry) {
     front.on('clientError', badRequest);
     front.on('connection', (socket) => { sockets.add(socket); tag(socket); socket.on('close', () => sockets.delete(socket)); });
   }
-  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: front, http3: { enabled: false, port: null, state: 'disabled', error: null, server: null }, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
+  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: front, http3: { enabled: false, port: null, mediaPort: null, state: 'disabled', error: null, mediaState: 'disabled', mediaError: null, server: null, mediaServer: null }, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
   await new Promise((resolve) => {
     front.once('error', (error) => {
       state.state = 'error';
@@ -4863,7 +5191,8 @@ function closeListener(state) {
     if (!server) { resolve(); return; }
     try { server.close(() => resolve()); } catch { resolve(); }
   });
-  const closing = [closeServer(state.server), closeServer(state.http3?.server)];
+  const closeMediaServer = state.http3?.mediaServer ? Promise.resolve().then(() => { try { state.http3.mediaServer.close(); } catch { /* already closed */ } }) : Promise.resolve();
+  const closing = [closeServer(state.server), closeServer(state.http3?.server), closeMediaServer];
   for (const socket of state.sockets) socket.destroy();
   return Promise.race([Promise.all(closing), new Promise((resolve) => setTimeout(resolve, 1500).unref?.())]);
 }
@@ -4902,6 +5231,8 @@ console.log('\n访问地址：');
 for (const entry of netConfig.entrypoints) {
   if (listeners.get(entry.id)?.state !== 'listening') continue;
   for (const url of entrypointUrls(entry)) console.log(`  ${url}${entry.proxy.enabled ? '（反向代理入口，浏览器请访问代理的地址）' : ''}`);
+  const listener = listeners.get(entry.id);
+  if (listener?.http3?.mediaState === 'listening') console.log(`  WebTransport 媒体：${entry.bind}:${listener.http3.mediaPort}（UDP）`);
 }
 if (netConfig.entrypoints.some((entry) => entry.https)) console.log('  使用自签名证书时浏览器会提示不安全，确认继续即可；也可以在“访问设置”里上传域名证书。');
 if (ENV_ENTRYPOINT) console.log('  入口由环境变量指定，网页上的网络设置为只读。');

@@ -286,7 +286,7 @@
           } catch { /* the browser may already have closed the socket */ }
         },
         send: (value) => {
-          if (!gateway.socket || gateway.socket.readyState !== window.WebSocket.OPEN) return false;
+          if (!gateway.socket || gateway.socket.readyState !== 1) return false;
           try {
             gateway.socket.send(typeof value === 'string' ? value : JSON.stringify(value));
             return true;
@@ -300,7 +300,8 @@
         window.setTimeout(() => onOpen?.({ demo: true, protocol: 'demo' }), 0);
         return gateway;
       }
-      if (typeof window.WebSocket !== 'function') {
+      const useQuic = Boolean(video?.canvas && typeof window.WebTransport === 'function' && this.health?.quic?.available && this.health.quic.mediaPort && this.health.quic.ticket);
+      if (!useQuic && typeof window.WebSocket !== 'function') {
         const error = makeError('error.mediaGatewayUnsupported', 'This browser does not support the media gateway.', { errorCode: 'MEDIA_GATEWAY_UNSUPPORTED' });
         gateway.state = 'unsupported';
         onError?.(error);
@@ -309,13 +310,17 @@
       }
       let url;
       try {
-        url = new URL('/api/bridge/media', this.baseUrl);
+        url = new URL(this.health?.quic?.path || '/api/bridge/media', this.baseUrl);
         if (sessionId) url.searchParams.set('sessionId', sessionId);
-        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        if (useQuic) {
+          url.protocol = 'https:';
+          url.port = String(this.health.quic.mediaPort || this.health.quic.port);
+          if (this.health.quic.ticket) url.searchParams.set('ticket', this.health.quic.ticket);
+        } else url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
         // video = { canvas, options, callbacks }: the socket lives in a worker that also decodes and draws the
         // video (media-worker.js); gateway.videoPipeline is its handle. Otherwise a plain WebSocket.
         if (video?.canvas) {
-          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), 'sunbridge-media-v1', video.canvas, { video: video.options, audio: video.audio || null, webrtc: video.webrtc !== false, callbacks: video.callbacks });
+          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : video.webrtc !== false, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
           gateway.socket = worker.socket;
           gateway.videoPipeline = worker.pipeline;
           gateway.workerControl = worker;
@@ -333,7 +338,7 @@
       let errorReported = false;
       gateway.socket.onopen = () => {
         if (gateway.closed) return;
-        if (gateway.socket.protocol && gateway.socket.protocol !== 'sunbridge-media-v1') {
+        if (gateway.socket.protocol && !['sunbridge-media-v1', 'sunbridge-media-quic-v1'].includes(gateway.socket.protocol)) {
           const error = makeError('error.mediaGatewayUnsupported', 'The media gateway protocol is not supported.', { errorCode: 'MEDIA_GATEWAY_UNSUPPORTED' });
           errorReported = true;
           gateway.state = 'unsupported';
@@ -377,12 +382,14 @@
       gateway.socket.onerror = () => {
         if (gateway.closed || errorReported) return;
         errorReported = true;
+        if (useQuic && this.health?.quic) this.health.quic.available = false;
         const error = makeError('error.mediaGatewayFailed', 'The browser media gateway failed.');
         gateway.state = 'failed';
         onError?.(error);
       };
       gateway.socket.onclose = (event) => {
         gateway.state = 'closed';
+        if (useQuic && !gateway.closed && this.health?.quic) this.health.quic.available = false;
         const expected = gateway.closed || event.code === 1000;
         if (!expected && !errorReported) {
           const error = makeError('error.mediaGatewayDisconnected', 'The browser media gateway disconnected.', { errorCode: 'MEDIA_GATEWAY_DISCONNECTED', closeCode: event.code });
