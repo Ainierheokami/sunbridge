@@ -10,10 +10,14 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "passwd": "node scripts/passwd.mjs"
+    "passwd": "node scripts/passwd.mjs",
+    "postinstall": "node -e \"if(process.platform==='win32'&&process.arch==='x64'){const f=require('fs'),p=require('path'),s=p.join(__dirname,'vendor','web-transport.win32-x64-msvc.node'),d=p.join(__dirname,'node_modules','@moq','web-transport','web-transport.win32-x64-msvc.node');if(f.existsSync(s)&&f.existsSync(p.dirname(d)))f.copyFileSync(s,d);}\""
   },
   "optionalDependencies": {
     "@currentspace/http3": "^1.0.0",
     "node-datachannel": "^0.33.4"
+  },
+  "dependencies": {
+    "@moq/web-transport": "^0.1.6"
   }
 }

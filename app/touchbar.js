@@ -118,6 +118,10 @@
         + (desktop ? `<div class="touchbar-segment" role="group" aria-label="${t('touch.mode')}"><span>${t('touch.mode')}</span><div>`
           + `<button type="button" data-touch-mode="direct" aria-pressed="${state.touchMode !== 'trackpad'}">${t('touch.direct')}</button>`
           + `<button type="button" data-touch-mode="trackpad" aria-pressed="${state.touchMode === 'trackpad'}">${t('touch.trackpad')}</button></div></div>` : '')
+        + `<div class="touchbar-segment touchbar-segment-3" role="group" aria-label="${t('touch.videoFit')}"><span>${t('touch.videoFit')}</span><div>`
+          + `<button type="button" data-video-fit="contain" aria-pressed="${(state.videoFit || 'contain') === 'contain'}">${t('touch.fitContain')}</button>`
+          + `<button type="button" data-video-fit="fill" aria-pressed="${state.videoFit === 'fill'}">${t('touch.fitFill')}</button>`
+          + `<button type="button" data-video-fit="cover" aria-pressed="${state.videoFit === 'cover'}">${t('touch.fitCover')}</button></div></div>`
         + item('control-mode', desktop ? 'gamepad' : 'mouse', t(desktop ? 'touch.toGame' : 'touch.toDesktop'))
         + `<label class="touchbar-dpi"><span>${t('touch.scale')} <strong>${state.videoZoom}%</strong></span><input type="range" min="100" max="350" step="25" value="${state.videoZoom}" data-touch-scale aria-label="${t('touch.scale')}"></label>`
         + (desktop ? `<label class="touchbar-dpi"><span>${t('touch.dpi')} <strong>${state.touchDpi}%</strong></span><input type="range" min="25" max="300" step="5" value="${state.touchDpi}" data-touch-dpi aria-label="${t('touch.dpi')}"></label><p class="touchbar-hint">${t(state.touchMode === 'trackpad' ? 'touch.trackpadHint' : 'touch.directHint')}</p>` : '');
@@ -167,6 +171,8 @@
       if (panel) { closeMenu(); togglePanel(panel); return; }
       const mode = event.target.closest('[data-touch-mode]')?.dataset.touchMode;
       if (mode) { options.setTouchMode(mode); renderMenu(); return; }
+      const fit = event.target.closest('[data-video-fit]')?.dataset.videoFit;
+      if (fit) { options.setVideoFit?.(fit); renderMenu(); return; }
       const action = event.target.closest('[data-touch-action]')?.dataset.touchAction;
       if (!action) return;
       if (action === 'end-session' && !endArmed) {

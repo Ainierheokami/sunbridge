@@ -61,19 +61,28 @@
     return Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
   }
 
-  // Map a pointer position to host coordinates, honouring the canvas' object-fit: contain letterbox.
-  function videoPoint(canvas, clientX, clientY) {
+  // Map a pointer position to host coordinates, honouring the canvas' object-fit (contain / fill / cover).
+  function videoMetrics(canvas) {
     const rect = canvas.getBoundingClientRect();
     // A canvas drawn by the media worker reports the video size in data attributes (its own width is fixed).
     const width = Number(canvas.dataset.videoWidth) || canvas.width || 1;
     const height = Number(canvas.dataset.videoHeight) || canvas.height || 1;
-    const scale = Math.min(rect.width / width, rect.height / height) || 1;
-    const drawnWidth = width * scale;
-    const drawnHeight = height * scale;
+    const fit = typeof getComputedStyle === 'function' ? getComputedStyle(canvas).objectFit : 'contain';
+    const scaleX = fit === 'fill' ? (rect.width / width || 1)
+      : fit === 'cover' ? (Math.max(rect.width / width, rect.height / height) || 1)
+        : (Math.min(rect.width / width, rect.height / height) || 1);
+    const scaleY = fit === 'fill' ? (rect.height / height || 1) : scaleX;
+    return { rect, width, height, scaleX, scaleY };
+  }
+
+  function videoPoint(canvas, clientX, clientY) {
+    const { rect, width, height, scaleX, scaleY } = videoMetrics(canvas);
+    const drawnWidth = width * scaleX;
+    const drawnHeight = height * scaleY;
     const left = rect.left + (rect.width - drawnWidth) / 2;
     const top = rect.top + (rect.height - drawnHeight) / 2;
-    const x = (clientX - left) / scale;
-    const y = (clientY - top) / scale;
+    const x = (clientX - left) / scaleX;
+    const y = (clientY - top) / scaleY;
     if (x < 0 || y < 0 || x >= width || y >= height) return null;
     return { x: Math.round(x), y: Math.round(y), width, height };
   }
@@ -362,10 +371,8 @@
     let relRemainderX = 0;
     let relRemainderY = 0;
     const moveBy = (dx, dy, dt) => {
-      const rect = canvas.getBoundingClientRect();
-      const width = Number(canvas.dataset.videoWidth) || canvas.width || 1;
-      const height = Number(canvas.dataset.videoHeight) || canvas.height || 1;
-      const scale = 1 / (Math.min(rect.width / width, rect.height / height) || 1);
+      const { scaleX } = videoMetrics(canvas);
+      const scale = 1 / (scaleX || 1);
       const speed = Math.hypot(dx, dy) / Math.max(dt, 1); // CSS px per ms
       const dpi = Math.max(25, Math.min(300, Number(getTouchDpi()) || 100)) / 100;
       const gain = scale * dpi * Math.min(3, 1.2 + speed * 0.9);

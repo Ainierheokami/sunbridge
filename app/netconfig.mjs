@@ -185,7 +185,7 @@ export function validateConfig(input, { lenient = false } = {}) {
     const trusted = [...new Set((Array.isArray(raw?.proxy?.trusted) ? raw.proxy.trusted : []).map((item) => String(item).trim()).filter(Boolean))].slice(0, 32);
     try { makeAddressMatcher(trusted); } catch (error) { fail(`${label}：${error.message}`); if (lenient) trusted.length = 0; }
     if (proxyEnabled && !trusted.length) fail(`${label}：启用反向代理时至少要填一个代理地址`);
-    const normalizedMediaPort = http3Enabled ? (http3Port || port) : null;
+    const normalizedMediaPort = http3Enabled ? (http3MediaPort || http3Port || port) : null;
     entrypoints.push({ id, name: String(raw?.name || '').trim().slice(0, 40), bind, port, https: raw?.https !== false, http3: { enabled: http3Enabled, port: http3Port || port, mediaPort: normalizedMediaPort }, proxy: { enabled: proxyEnabled, trusted } });
   }
   // Two entrypoints cannot share a port when either listens on all addresses (or both on the same one).
@@ -193,7 +193,7 @@ export function validateConfig(input, { lenient = false } = {}) {
     for (let b = a + 1; b < entrypoints.length; b += 1) {
       const x = entrypoints[a]; const y = entrypoints[b];
       const wildcard = (bind) => bind === '0.0.0.0' || bind === '::';
-      const ports = (entry) => [entry.port, ...(entry.http3.enabled && (entry.http3.port || entry.port) !== entry.port ? [entry.http3.port] : [])];
+      const ports = (entry) => [...new Set([entry.port, ...(entry.http3.enabled ? [entry.http3.port || entry.port, entry.http3.mediaPort || entry.http3.port || entry.port] : [])])];
       const shared = ports(x).find((port) => ports(y).includes(port));
       if (shared && (x.bind === y.bind || wildcard(x.bind) || wildcard(y.bind))) fail(`入口 ${a + 1} 和入口 ${b + 1} 使用了同一个端口 ${shared}`);
     }

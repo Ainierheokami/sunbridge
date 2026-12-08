@@ -438,7 +438,7 @@
     settingText.forEach(([selector, titleKey, hintKey]) => { const toggle = qs(selector); if (!toggle) return; const row = toggle.closest('.setting-row'); setText('strong', t(titleKey), row); setText('small', t(hintKey), row); });
     const rowCopy = [['#controlModeRow', 'settings.controlMode', 'settings.controlModeHint'], ['#bitrateModeRow', 'settings.bitrateMode', 'settings.bitrateModeHint'], ['#clipboardConfirmRow', 'settings.clipboardConfirm', 'settings.clipboardConfirmHint']];
     rowCopy.forEach(([selector, titleKey, hintKey]) => { const row = qs(selector); if (!row) return; setText('strong', t(titleKey), row); setText('small', t(hintKey), row); });
-    const optionCopy = { '#resolutionSelect option[value="auto"]': 'settings.adaptiveWindow', '#controlModeSelect option[value="auto"]': 'control.auto', '#controlModeSelect option[value="desktop"]': 'control.desktop', '#controlModeSelect option[value="game"]': 'control.game', '#bitrateModeSelect option[value="auto"]': 'bitrate.auto', '#codecSelect option[value="auto"]': 'codec.auto', '#bitrateModeSelect option[value="fixed"]': 'bitrate.fixed', '#clipboardConfirmSelect option[value="never"]': 'settings.clipboardConfirmNever' };
+    const optionCopy = { '#resolutionSelect option[value="auto"]': 'settings.adaptiveWindow', '#resolutionSelect option[value="host"]': 'settings.keepHost', '#controlModeSelect option[value="auto"]': 'control.auto', '#controlModeSelect option[value="desktop"]': 'control.desktop', '#controlModeSelect option[value="game"]': 'control.game', '#bitrateModeSelect option[value="auto"]': 'bitrate.auto', '#codecSelect option[value="auto"]': 'codec.auto', '#bitrateModeSelect option[value="fixed"]': 'bitrate.fixed', '#clipboardConfirmSelect option[value="never"]': 'settings.clipboardConfirmNever' };
     Object.entries(optionCopy).forEach(([selector, key]) => setText(selector, t(key)));
     setText('.settings-footnote p', t('settings.footnote'));
     const drawer = qs('#settingsDrawer');
@@ -507,7 +507,7 @@
     if (!qs('#primaryHostMeta')) setText('.hero-heading-wrap p', host ? hostSummary(host) : t('overview.noHostMeta'));
     setText('#primaryHostStatus', host ? (online ? t('overview.ready') : t('common.offline')) : t('overview.noHostStatus'));
     setText('#primaryHostTransport', host?.paired ? t('overview.pairedHost') : t('host.unpaired'));
-    setText('#primaryHostOutput', host ? (state.settings.resolution === 'auto' ? t('settings.adaptiveShort') : state.settings.height + 'p') : '—');
+    setText('#primaryHostOutput', host ? (state.settings.resolution === 'auto' ? t('settings.adaptiveShort') : state.settings.resolution === 'host' ? t('settings.keepHostShort') : state.settings.height + 'p') : '—');
     setText('#primaryHostFps', host ? String(state.settings.fps) : '—');
     setText('#primaryHostPing', state.diagnostic.result ? formatMs(state.diagnostic.result.latency) : '—');
     const button = qs('.hero-actions [data-action="connect"]');
@@ -722,12 +722,12 @@
   const saveSettings = () => {
     try { localStorage.setItem('sunbridge.settings.v1', JSON.stringify(state.settings)); } catch { /* private mode */ }
   };
-  const resolutionLabel = () => (state.settings.resolution === 'auto' ? t('settings.adaptive') : state.settings.width + '×' + state.settings.height);
+  const resolutionLabel = () => (state.settings.resolution === 'auto' ? t('settings.adaptive') : state.settings.resolution === 'host' ? t('settings.keepHost') : state.settings.width + '×' + state.settings.height);
 
   const renderSettings = () => {
     const resolution = qs('#resolutionSelect') || qsa('.settings-card .setting-row select')[0];
     const fps = qs('#fpsSelect') || qsa('.settings-card .setting-row select')[1];
-    if (resolution) resolution.value = state.settings.resolution === 'auto' ? 'auto' : state.settings.width + 'x' + state.settings.height;
+    if (resolution) resolution.value = (state.settings.resolution === 'auto' || state.settings.resolution === 'host') ? state.settings.resolution : state.settings.width + 'x' + state.settings.height;
     if (fps) fps.value = String(state.settings.fps);
     const controlMode = qs('#controlModeSelect'); if (controlMode) controlMode.value = state.settings.controlMode;
     const bitrateMode = qs('#bitrateModeSelect'); if (bitrateMode) bitrateMode.value = state.settings.bitrateMode;
@@ -746,6 +746,7 @@
     }
     const stream = qs('#streamOverlay');
     if (!stream) return;
+    stream.dataset.videoFit = videoFit();
     const drawerScale = qs('[data-drawer-scale]'); if (drawerScale && document.activeElement !== drawerScale) drawerScale.value = String(nearestDisplayScale(videoZoom()));
     const drawerDpi = qs('[data-drawer-dpi]'); if (drawerDpi && document.activeElement !== drawerDpi) drawerDpi.value = String(touchDpi());
     const drawerScaleValue = qs('[data-drawer-scale-value]'); if (drawerScaleValue) drawerScaleValue.textContent = `${nearestDisplayScale(videoZoom())}%`;
@@ -1133,6 +1134,38 @@
     }
   };
 
+  const testQuic = async () => {
+    if (typeof window.WebTransport !== 'function') return { status: 'warn', detail: t('diag.detail.quicUnsupported') };
+    let health;
+    try {
+      const response = await fetch('/api/bridge/health', { cache: 'no-store' });
+      health = await response.json();
+    } catch { health = bridge.health; }
+    const quic = health?.quic;
+    if (!quic?.available || !quic.mediaPort || !quic.ticket) return { status: 'warn', detail: t('diag.detail.quicOff') };
+    const url = new URL(quic.path || '/api/bridge/media', window.location.origin);
+    url.protocol = 'https:';
+    url.port = String(quic.mediaPort);
+    url.searchParams.set('probe', '1');
+    url.searchParams.set('ticket', quic.ticket);
+    const target = `${url.hostname}:${url.port}`;
+    let transport = null;
+    try {
+      const started = performance.now();
+      transport = new WebTransport(url.toString());
+      await Promise.race([
+        transport.ready,
+        new Promise((_, reject) => window.setTimeout(() => reject(new Error('timeout (5s)')), 5000)),
+      ]);
+      const connectMs = Math.round(performance.now() - started);
+      return { status: connectMs > 250 ? 'warn' : 'ok', detail: t('diag.detail.quicOk', { target, connect: connectMs }), elapsedMs: connectMs };
+    } catch (error) {
+      return { status: 'fail', detail: t('diag.detail.quicFail', { target, error: String(error?.message || error) }) };
+    } finally {
+      try { transport?.close(); } catch { /* closed */ }
+    }
+  };
+
   const browserChecks = async () => {
     const checks = [];
     const add = (id, status, detail, elapsedMs = null) => checks.push({ id, group: 'browser', status, detail, elapsedMs });
@@ -1147,6 +1180,8 @@
     add('browser.rtt', rtt == null ? 'fail' : rtt > 150 ? 'warn' : 'ok', rtt == null ? t('diag.detail.rttFail') : t('diag.detail.rtt', { rtt, count: samples.length }), rtt);
     const webrtc = await testWebrtc();
     add('browser.webrtc', webrtc.status, webrtc.detail, webrtc.elapsedMs);
+    const quic = await testQuic();
+    add('browser.quic', quic.status, quic.detail, quic.elapsedMs);
     const size = adaptiveSize();
     const support = await decodableCodecs({ ...size, fps: state.settings.fps || 60 });
     const mode = (codec) => t('stats.decodeMode.' + (support[codec + 'Hw'] ? 'hw' : support[codec] ? 'sw' : 'no'));
@@ -1985,11 +2020,12 @@
       keyboardInput: qs('#streamKeyboardInput'),
       t,
       hydrateIcons,
-      getState: () => ({ controlMode: state.controlMode, touchMode: touchMode(), touchDpi: touchDpi(), videoZoom: videoZoom(), fullscreen: Boolean(document.fullscreenElement), sticky: state.inputController?.stats.sticky || [] }),
+      getState: () => ({ controlMode: state.controlMode, touchMode: touchMode(), touchDpi: touchDpi(), videoZoom: videoZoom(), videoFit: videoFit(), fullscreen: Boolean(document.fullscreenElement), sticky: state.inputController?.stats.sticky || [] }),
       showKeyboard: showSoftKeyboard,
       setTouchMode,
       setTouchDpi,
       setVideoZoom,
+      setVideoFit,
       toggleControlMode,
       toggleFullscreen,
       endSession: () => stopStream(),
@@ -2181,10 +2217,11 @@
   // Effective settings for one stream: host overrides > global settings; "auto" control mode = desktop for the Desktop app.
   const streamPlan = (host, app) => {
     const hs = host?.stream || {};
-    const adaptive = hs.adaptive === true || (!hs.width && hs.adaptive !== false && state.settings.resolution === 'auto');
+    const keepHostResolution = hs.keepHostResolution === true || (!hs.width && hs.adaptive !== true && state.settings.resolution === 'host');
+    const adaptive = !keepHostResolution && (hs.adaptive === true || (!hs.width && hs.adaptive !== false && state.settings.resolution === 'auto'));
     const size = hs.width ? { width: hs.width, height: hs.height } : adaptive ? adaptiveSize() : { width: state.settings.width, height: state.settings.height };
     const globalMode = state.settings.controlMode !== 'auto' ? state.settings.controlMode : (isDesktopApp(app) ? 'desktop' : 'game');
-    return { adaptive, ...size, fps: hs.fps || state.settings.fps, controlMode: hs.controlMode || globalMode, bitrateMode: hs.bitrateMode || state.settings.bitrateMode };
+    return { adaptive, keepHostResolution, ...size, fps: hs.fps || state.settings.fps, controlMode: hs.controlMode || globalMode, bitrateMode: hs.bitrateMode || state.settings.bitrateMode };
   };
 
   const applyControlModeUi = () => {
@@ -2218,6 +2255,17 @@
   const setTouchMode = (mode) => {
     try { localStorage.setItem('sunbridge.setting.touch-mode', mode); } catch { /* storage blocked */ }
     showToast(t(mode === 'trackpad' ? 'touch.trackpad' : 'touch.direct'), t(mode === 'trackpad' ? 'touch.trackpadHint' : 'touch.directHint'));
+  };
+  const videoFit = () => {
+    let saved = null;
+    try { saved = localStorage.getItem('sunbridge.setting.video-fit'); } catch { /* storage blocked */ }
+    return saved === 'fill' || saved === 'cover' ? saved : 'contain';
+  };
+  const setVideoFit = (fit) => {
+    const next = fit === 'fill' || fit === 'cover' ? fit : 'contain';
+    try { localStorage.setItem('sunbridge.setting.video-fit', next); } catch { /* storage blocked */ }
+    const stream = qs('#streamOverlay');
+    if (stream) stream.dataset.videoFit = next;
   };
   const touchDpi = () => {
     let saved = null;
@@ -2496,7 +2544,7 @@
       const host = state.streamHost; const app = state.streamApp;
       const base = state.streamPlan || streamPlan(host, app);
       const plan = await fitToHardwareDecoder(base, host);
-      const fresh = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, bitrateMode: plan.bitrateMode, videoCodecs: await preferredCodecs(plan), codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
+      const fresh = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs: await preferredCodecs(plan), codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
       state.streamSession = fresh;
       startSessionEvents();
       void syncDisplayScale();
@@ -2660,7 +2708,7 @@
     applyControlModeUi();
     try {
       const videoCodecs = await preferredCodecs(plan);
-      const session = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, bitrateMode: plan.bitrateMode, videoCodecs, codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
+      const session = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs, codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
       state.streamSession = session;
       state.activeRemoteSession = null;
       renderResolutionButton();
@@ -2772,8 +2820,8 @@
     const stream = host.stream || {};
     const field = (label, control, extra = '') => '<label class="host-field' + extra + '"><span>' + esc(label) + '</span>' + control + '</label>';
     const input = (name, value, placeholder, attrs = '') => '<div class="input-shell"><input name="' + name + '" value="' + esc(value ?? '') + '" placeholder="' + esc(placeholder || '') + '" autocomplete="off" ' + attrs + ' /></div>';
-    const currentResolution = stream.width ? stream.width + 'x' + stream.height : stream.adaptive ? 'auto' : '';
-    const resolutionOptions = [['', t('hostm.followGlobal', { value: resolutionLabel() })], ['auto', t('settings.adaptiveWindow')], ...RESOLUTIONS.map(([w, h]) => [w + 'x' + h, w + ' × ' + h])];
+    const currentResolution = stream.keepHostResolution ? 'host' : stream.width ? stream.width + 'x' + stream.height : stream.adaptive ? 'auto' : '';
+    const resolutionOptions = [['', t('hostm.followGlobal', { value: resolutionLabel() })], ['auto', t('settings.adaptiveWindow')], ['host', t('settings.keepHost')], ...RESOLUTIONS.map(([w, h]) => [w + 'x' + h, w + ' × ' + h])];
     if (currentResolution && !resolutionOptions.some(([value]) => value === currentResolution)) resolutionOptions.push([currentResolution, stream.width + ' × ' + stream.height]);
     const fpsOptions = [['', t('hostm.followGlobal', { value: state.settings.fps + ' fps' })], ...FRAME_RATES.map((fps) => [String(fps), fps + ' fps'])];
     const controlOptions = [['', t('hostm.followGlobal', { value: t('control.' + state.settings.controlMode) })], ['desktop', t('control.desktop')], ['game', t('control.game')]];
@@ -2837,7 +2885,8 @@
   const hostFormChanges = (form, host) => {
     const value = (name) => form[name].value.trim();
     const [width, height] = /^\d+x\d+$/.test(value('resolution')) ? value('resolution').split('x').map(Number) : [null, null];
-    const adaptive = value('resolution') === 'auto' ? true : width ? false : null;
+    const keepHostResolution = value('resolution') === 'host' ? true : null;
+    const adaptive = value('resolution') === 'auto' ? true : (width || keepHostResolution) ? false : null;
     const bitrate = value('bitrate').replace(',', '.');
     return {
       name: value('name'),
@@ -2845,7 +2894,7 @@
       httpPort: value('httpPort') || null,
       httpsPort: value('httpsPort') || null,
       mac: value('mac') || null,
-      stream: { width, height, adaptive, fps: Number(value('fps')) || null, bitrateKbps: bitrate ? Math.round(Number(bitrate) * 1000) || bitrate : null, controlMode: value('controlMode') || null, bitrateMode: value('bitrateMode') || null },
+      stream: { width, height, adaptive, keepHostResolution, fps: Number(value('fps')) || null, bitrateKbps: bitrate ? Math.round(Number(bitrate) * 1000) || bitrate : null, controlMode: value('controlMode') || null, bitrateMode: value('bitrateMode') || null },
     };
   };
 
@@ -2985,7 +3034,7 @@
     const target = event.target;
     if (target.matches('#resolutionSelect')) {
       const match = String(target.value).match(/(\d+)x(\d+)/);
-      if (target.value === 'auto') state.settings.resolution = 'auto';
+      if (target.value === 'auto' || target.value === 'host') state.settings.resolution = target.value;
       else if (match) Object.assign(state.settings, { resolution: target.value, width: Number(match[1]), height: Number(match[2]) });
       saveSettings(); renderAll();
     }
