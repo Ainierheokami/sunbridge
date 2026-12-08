@@ -45,6 +45,7 @@ Sunbridge 跑在你自己的电脑上（通常就是装 Sunshine 的那台），
 ### 网络与稳定
 
 - **WebRTC（UDP）传输**：画面和声音走 UDP，路上丢一个包只影响那一帧，不会像 TCP 那样卡住整条连接，经过 VPS / 跨运营商的线路也能跑满带宽；UDP 不通时自动改用 WebSocket。需要放通一个 UDP 端口，见[常见问题](#常见问题)。
+- **HTTP/3 + QUIC 入口**：访问设置可以为 HTTPS 入口开启独立的 HTTP/3/QUIC 端口。Sunbridge 通过 `Alt-Svc` 通知浏览器自动升级，HTTP/1.1、WebSocket 和 WebRTC 继续使用各自的回落路径。HTTP/3 依赖可选的 `@currentspace/http3`，在 Windows 上使用内置 WASM 运行时。
 - **两段自适应码率**：主机 → Bridge（丢包、FEC 无法恢复的帧）和 Bridge → 浏览器（排队延迟、积压、实际带宽）分别探测，取较低者作为目标，统计面板分开显示两段；设定的码率是上限，实际码率超出会被自动压回去。
 - **延迟有上限**：网络拥塞时按整帧丢弃并跳到下一个关键帧，画面只会短暂停顿，不会花屏，也不会越积越慢。
 - **断线自动重连**：网络切换、电脑休眠唤醒、服务重启后自动恢复；刷新页面可以一键回到正在进行的串流。
@@ -174,6 +175,8 @@ sunbridge/
 | `SUNBRIDGE_TRUST_PROXY` | `1`：由反向代理提供 HTTPS |
 | `SUNBRIDGE_TRUSTED_PROXIES` | 允许连接的反向代理地址，如 `127.0.0.1,172.16.0.0/12` |
 | `SUNBRIDGE_ALLOWED_ORIGINS` | 额外允许的页面来源，如 `https://example.com` |
+| `SUNBRIDGE_HTTP3` | `1`：为环境入口开启 HTTP/3 + QUIC（需要 HTTPS） |
+| `SUNBRIDGE_HTTP3_PORT` | HTTP/3 的 UDP/TCP 端口，留空时使用网页端口加 1 |
 | `SUNBRIDGE_DATA_DIR` | 数据目录，默认 `data/` |
 
 ## 常见问题
@@ -194,6 +197,12 @@ sunbridge/
 - 地址默认用浏览器打开网页时的域名或 IP；经反向代理或 UDP 端口号不同时，在“访问设置 → WebRTC（UDP）”里填写公网地址和端口。
 
 连不上时会在约 8 秒后自动改用 WebSocket，统计面板会显示原因。依赖 `node-datachannel` 在首次启动时自动安装；装不上（离线、访问 npm 受限）时 WebRTC 不可用，其余功能不受影响。可以运行 `./start.sh deps`（Windows：`start.bat deps`，或菜单里的“安装 / 修复依赖”）重新安装，它会说明失败原因，国内网络建议先 `npm config set registry https://registry.npmmirror.com`。
+
+**怎么让 HTTP/3 / QUIC 生效？**
+
+在“访问设置”的入口卡片打开“HTTP/3（QUIC）”，填写一个没有被其他入口占用的端口并保存。该端口同时需要放行 UDP 和 TCP，证书使用当前配置的证书。浏览器先访问原来的 `https://` 地址，收到 `Alt-Svc` 后会自动尝试 `h3`；QUIC 不可达时浏览器继续使用 HTTPS。HTTP/3 优化的是网页、API 和控制面，视频和音频仍按 WebRTC（UDP）或 WebSocket 的媒体方案传输。
+
+命令行部署可以设置 `SUNBRIDGE_HTTP3=1` 和可选的 `SUNBRIDGE_HTTP3_PORT`。通过反向代理使用时，需要在代理或负载均衡器上单独转发 QUIC/UDP，并把 HTTP/3 端口配置成外网可达端口。
 
 **地址栏显示证书有效，却有红色感叹号？**
 通常是以前在这个域名上点过“继续前往（不安全）”。点地址栏左侧图标，选择“重新启用警告”，或重启浏览器。

@@ -126,11 +126,15 @@ async function status() {
   console.log(`  入口${environmentEntrypoint() ? dim('（由环境变量指定）') : ''}`);
   for (const entry of entrypoints()) {
     console.log(`    ${entry.name || entry.id}：${entry.https ? 'HTTPS' : 'HTTP'}，监听 ${entry.bind}:${entry.port}${entry.proxy.enabled ? `，反向代理 ${entry.proxy.trusted.join(', ')}` : ''}`);
+    if (entry.http3?.enabled) console.log(`      HTTP/3 / QUIC：${entry.bind}:${entry.http3.port || entry.port + 1}`);
     if (!entry.proxy.enabled) for (const url of entryUrls(entry)) console.log(`      ${cyan(url)}`);
   }
   console.log(`  允许的地址     ${config.allowedHosts.length ? config.allowedHosts.join(', ') : dim('不限')}`);
   const missing = missingDependencies();
-  console.log(`  WebRTC 组件    ${missing.length ? yellow(`未安装（${missing.join('、')}）`) + dim(` —— 运行 ${SCRIPT} deps 安装`) : green('已安装')}${config.webrtc?.enabled === false ? dim('，已在设置中关闭') : ''}`);
+  const missingWebrtc = missing.filter((name) => name === 'node-datachannel');
+  const missingHttp3 = missing.filter((name) => name === '@currentspace/http3');
+  console.log(`  WebRTC 组件    ${missingWebrtc.length ? yellow(`未安装（${missingWebrtc.join('、')}）`) + dim(` —— 运行 ${SCRIPT} deps 安装`) : green('已安装')}${config.webrtc?.enabled === false ? dim('，已在设置中关闭') : ''}`);
+  console.log(`  HTTP/3 组件    ${missingHttp3.length ? yellow('未安装') + dim(` —— 运行 ${SCRIPT} deps 安装`) : green('已安装')}`);
   const setupCode = readText(setupCodeFile(DATA_DIR));
   if (auth.user) {
     console.log(`  登录账号       ${auth.user.username}（${validSessions().length} 个有效登录会话）`);
@@ -154,9 +158,8 @@ async function status() {
   console.log('');
 }
 
-// Optional npm dependencies (package.json optionalDependencies; node-datachannel for WebRTC). Checked by
-// loading the modules themselves: npm reports success even when an optional package failed to download, so
-// its exit code proves nothing. Without them Sunbridge runs with media over WebSocket only.
+// Optional npm dependencies (WebRTC and HTTP/3). Checked by loading the modules themselves: npm reports
+// success even when an optional package failed to download, so its exit code proves nothing.
 const NPM = IS_WINDOWS ? 'npm.cmd' : 'npm';
 const MIRROR = 'https://registry.npmmirror.com';
 
@@ -214,14 +217,14 @@ function ensureDependencies({ quiet = true } = {}) {
     return true;
   }
   if (quiet && missing.length && recentlyFailed()) {
-    console.log(dim(`WebRTC 组件未安装，画面走 WebSocket。联网后运行 ${SCRIPT} deps 安装。`));
+    console.log(dim(`可选组件未安装（${missing.join('、')}）。联网后运行 ${SCRIPT} deps 安装。`));
     return false;
   }
-  console.log(`\n${bold('安装依赖')} ${dim(missing.length ? `缺少 ${missing.join('、')}（WebRTC 需要，约 10 MB，只需安装一次）` : '程序更新后需要更新依赖')}`);
+  console.log(`\n${bold('安装依赖')} ${dim(missing.length ? `缺少 ${missing.join('、')}（只需安装一次）` : '程序更新后需要更新依赖')}`);
   const version = npm(['--version']);
   if (version.status !== 0) {
     console.log(yellow('  未找到 npm（Node.js 自带）。请重新安装 Node.js 并保留 npm 组件：https://nodejs.org/'));
-    console.log(dim('  在此之前 Sunbridge 照常运行，画面走 WebSocket（没有 WebRTC）。'));
+    console.log(dim('  在此之前 Sunbridge 照常运行，未安装的可选传输会自动回落。'));
     return false;
   }
   const registry = (npm(['config', 'get', 'registry']).stdout || '').trim();
@@ -236,7 +239,7 @@ function ensureDependencies({ quiet = true } = {}) {
   noteInstall(false);
   const diagnosis = diagnoseRegistry(registry || 'npm 下载源');
   console.log(yellow(`  ${missing.join('、')} 没有装上：${diagnosis.reachable ? `下载源可以访问，但没有这个平台（${process.platform}-${process.arch}）可用的版本，或下载中途失败` : diagnosis.why}。`));
-  console.log(dim('  Sunbridge 照常运行，画面走 WebSocket（没有 WebRTC）。'));
+  console.log(dim('  Sunbridge 照常运行，未安装的可选传输会自动回落。'));
   console.log('  解决办法：');
   if (!diagnosis.reachable && !registry.includes('npmmirror')) console.log(`    1. 访问 npm 慢或失败（国内常见）时换成镜像源：${cyan(`npm config set registry ${MIRROR}`)}`);
   console.log(`    ${!diagnosis.reachable && !registry.includes('npmmirror') ? '2' : '1'}. 重新安装：${cyan(`${SCRIPT} deps`)}（或在 app 目录执行 ${cyan('npm install --omit=dev --loglevel=verbose')} 查看详细过程）`);

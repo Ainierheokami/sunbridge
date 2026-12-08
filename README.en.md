@@ -38,6 +38,7 @@ Sunbridge runs on your own computer (usually the one running Sunshine) and turns
 - **Most efficient codec automatically**: AV1 or HEVC when the browser hardware-decodes them at the stream's resolution and frame rate (30–50% less bitrate than H.264 for the same picture), otherwise the host encodes H.264. If hardware decoding turns out to be unavailable mid-stream, or software decoding can't keep up, it switches automatically.
 - **Pass-through, never re-encoded**: the browser decodes the host's original bitstream with WebCodecs (hardware first). No extra quality loss or latency. Receiving, decoding and drawing run in a worker, so a busy page can't hold up the video, and the decoder picks hardware first for the actual bitstream and size.
 - **WebRTC (UDP) transport**: video and audio over UDP, so a lost packet costs only its frame instead of stalling the whole TCP connection; paths through a VPS or across ISPs reach their full bandwidth. Falls back to the WebSocket when UDP can't get through. Needs one UDP port open (see below).
+- **HTTP/3 + QUIC entrypoint**: Access settings can enable a separate HTTP/3/QUIC port for an HTTPS entrypoint. Sunbridge advertises it with `Alt-Svc`, while HTTP/1.1, WebSocket and WebRTC keep their existing fallbacks. The optional `@currentspace/http3` package uses its bundled WASM runtime on Windows.
 - **Lean transport**: video is assembled into whole frames before it leaves your machine, so FEC redundancy and packet headers don't travel over the internet (about 25–30% less bandwidth, given back to the encoder as quality).
 - **Adaptive resolution**: matches the browser window in device pixels for crisp text, and follows resizes, rotation and fullscreen (at most one change every 4 seconds); a button in the stream bar keeps the current resolution instead.
 - **Interaction test and diagnostic report**: the Network page measures round trip and up/down speed between the browser and Sunbridge, replays fullscreen, keyboard lock and pointer lock exactly as a stream does to show which keys reach the page, and copies or downloads a diagnostic report for bug reports.
@@ -131,7 +132,7 @@ sunbridge/
 
 ## Environment variables (optional)
 
-Settings live in `data/config.json` and are edited in the web page. When the port / bind variables are set they define a single entrypoint and the web entrypoint settings become read-only: `SUNBRIDGE_PORT`, `SUNBRIDGE_BIND`, `SUNBRIDGE_TLS` (`off` disables HTTPS), `SUNBRIDGE_TLS_CERT`, `SUNBRIDGE_TLS_KEY`, `SUNBRIDGE_TRUST_PROXY`, `SUNBRIDGE_TRUSTED_PROXIES`, `SUNBRIDGE_ALLOWED_ORIGINS`, `SUNBRIDGE_DATA_DIR`.
+Settings live in `data/config.json` and are edited in the web page. When the port / bind variables are set they define a single entrypoint and the web entrypoint settings become read-only: `SUNBRIDGE_PORT`, `SUNBRIDGE_BIND`, `SUNBRIDGE_TLS` (`off` disables HTTPS), `SUNBRIDGE_TLS_CERT`, `SUNBRIDGE_TLS_KEY`, `SUNBRIDGE_TRUST_PROXY`, `SUNBRIDGE_TRUSTED_PROXIES`, `SUNBRIDGE_ALLOWED_ORIGINS`, `SUNBRIDGE_HTTP3`, `SUNBRIDGE_HTTP3_PORT`, `SUNBRIDGE_DATA_DIR`.
 
 ## WebRTC (UDP)
 
@@ -141,6 +142,12 @@ The browser must reach one UDP port on the bridge, by default the same number as
 - The address is the one the page was opened with; behind a reverse proxy, or with a different UDP port, set the public address in Access → WebRTC (UDP).
 
 If UDP can't get through, media moves to the WebSocket after about 8 seconds and the stats panel ("Media channel") says why. The `node-datachannel` dependency is installed on the first start; without it (offline, npm blocked) WebRTC is unavailable and everything else works. `./start.sh deps` (Windows: `start.bat deps`, or “install / repair dependencies” in the menu) installs it again and explains a failure.
+
+## HTTP/3 and QUIC
+
+Open **HTTP/3 (QUIC)** on an HTTPS entrypoint in Access settings and choose a free port. Allow both UDP and TCP on that port. The browser first opens the normal `https://` URL, then upgrades to `h3` after receiving `Alt-Svc`; it continues using HTTPS when QUIC is unreachable. HTTP/3 covers the page, API and control plane. Video and audio still use WebRTC (UDP) or the WebSocket media fallback.
+
+For command-line deployments set `SUNBRIDGE_HTTP3=1` and optionally `SUNBRIDGE_HTTP3_PORT`. A reverse proxy or load balancer needs separate QUIC/UDP forwarding for the advertised port.
 
 ## Browser support
 

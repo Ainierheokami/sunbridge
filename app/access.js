@@ -162,6 +162,7 @@
     const listener = state.network.listeners.find((item) => item.id === entry.id);
     const locked = state.network.locked;
     const update = (changes) => { Object.assign(entry, changes); state.dirty = true; render(); };
+    const http3 = entry.http3 || { enabled: false, port: null };
     const bindChoice = ['0.0.0.0', '127.0.0.1'].includes(entry.bind) ? entry.bind : 'custom';
     const statusText = !listener ? t('access.stateNew') : listener.state === 'listening' ? t('access.stateListening') : listener.error ? t('access.stateError', { error: listener.error }) : t('access.stateStopped');
     return h('div', { class: 'entry-row' },
@@ -178,13 +179,17 @@
         bindChoice === 'custom' ? h('label', { class: 'host-field' }, h('span', { text: t('access.bindAddress') }), h('div', { class: 'input-shell' }, h('input', { value: entry.bind, placeholder: state.network.machine.addresses[0] || '192.168.1.10', disabled: locked, oninput: (event) => { entry.bind = event.target.value.trim(); markDirty(); } }))) : null,
         h('label', { class: 'host-field' }, h('span', { text: t('access.port') }), h('div', { class: 'input-shell' }, h('input', { type: 'number', min: '1', max: '65535', value: String(entry.port), disabled: locked, oninput: (event) => { entry.port = Number(event.target.value); markDirty(); } })))),
       h('div', { class: 'setting-row' }, h('span', {}, h('strong', { text: t('access.https') }), h('small', { text: t('access.httpsHint') })),
-        h('button', { class: `toggle${entry.https ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(entry.https), 'aria-label': t('access.https'), disabled: locked, onclick: () => update({ https: !entry.https }) }, h('span'))),
+        h('button', { class: `toggle${entry.https ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(entry.https), 'aria-label': t('access.https'), disabled: locked, onclick: () => update({ https: !entry.https, ...(entry.https ? { http3: { ...http3, enabled: false } } : {}) }) }, h('span'))),
+      h('div', { class: 'setting-row' }, h('span', {}, h('strong', { text: t('access.http3') }), h('small', { text: t('access.http3Hint') })),
+        h('button', { class: `toggle${http3.enabled ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(http3.enabled), 'aria-label': t('access.http3'), disabled: locked || !entry.https, onclick: () => update({ http3: { enabled: !http3.enabled, port: http3.port || (entry.port < 65535 ? entry.port + 1 : null) } }) }, h('span'))),
+      http3.enabled ? h('label', { class: 'host-field' }, h('span', { text: t('access.http3Port') }), h('div', { class: 'input-shell' }, h('input', { type: 'number', min: '1', max: '65535', value: String(http3.port || entry.port + 1), disabled: locked, oninput: (event) => { entry.http3.port = Number(event.target.value); markDirty(); } }))) : null,
       h('div', { class: 'setting-row' }, h('span', {}, h('strong', { text: t('access.proxy') }), h('small', { text: t('access.proxyHint') })),
         h('button', { class: `toggle${entry.proxy.enabled ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(entry.proxy.enabled), 'aria-label': t('access.proxy'), disabled: locked, onclick: () => update({ proxy: { ...entry.proxy, enabled: !entry.proxy.enabled, trusted: entry.proxy.trusted.length ? entry.proxy.trusted : ['127.0.0.1', '::1'] } }) }, h('span'))),
       entry.proxy.enabled ? h('label', { class: 'host-field entry-proxy' }, h('span', { text: t('access.proxyTrusted') }),
         h('div', { class: 'input-shell' }, h('input', { value: entry.proxy.trusted.join(', '), placeholder: '127.0.0.1, 172.16.0.0/12', disabled: locked, oninput: (event) => { entry.proxy.trusted = event.target.value.split(/[,\s]+/).filter(Boolean); markDirty(); } })),
         h('small', { class: 'host-hint', text: t('access.proxyTrustedHint') })) : null,
-      listener?.urls?.length && !entry.proxy.enabled ? h('p', { class: 'host-hint' }, t('access.urls'), ' ', listener.urls.map((url, i) => [i ? ' · ' : '', h('a', { href: url, text: url })])) : null);
+      listener?.urls?.length && !entry.proxy.enabled ? h('p', { class: 'host-hint' }, t('access.urls'), ' ', listener.urls.map((url, i) => [i ? ' · ' : '', h('a', { href: url, text: url })])) : null,
+      http3.enabled ? h('p', { class: `host-hint${listener?.http3?.state === 'error' ? ' is-warn' : ''}`, text: t('access.http3Status', { port: listener?.http3?.port || http3.port || entry.port + 1, state: listener?.http3?.state || 'starting', error: listener?.http3?.error || '' }) }) : null);
   }
 
   function entrypointsCard() {
@@ -196,7 +201,7 @@
       locked || state.draft.entrypoints.length >= 8 ? null : h('button', { class: 'secondary-button', type: 'button', onclick: () => {
         const used = new Set(state.draft.entrypoints.map((entry) => entry.port));
         let port = 8443; while (used.has(port)) port += 1;
-        state.draft.entrypoints.push({ id: '', name: '', bind: '0.0.0.0', port, https: true, proxy: { enabled: false, trusted: [] } });
+        state.draft.entrypoints.push({ id: '', name: '', bind: '0.0.0.0', port, https: true, http3: { enabled: false, port: null }, proxy: { enabled: false, trusted: [] } });
         state.dirty = true; render();
       } }, h('span', { 'data-icon': 'plus', 'aria-hidden': 'true' }), t('access.addEntry')));
   }

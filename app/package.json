@@ -13,6 +13,7 @@
     "passwd": "node scripts/passwd.mjs"
   },
   "optionalDependencies": {
+    "@currentspace/http3": "^1.0.0",
     "node-datachannel": "^0.33.4"
   }
 }

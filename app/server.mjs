@@ -30,6 +30,14 @@ import tls from 'node:tls';
 await import('./media.js');
 const Media = globalThis.SunbridgeMedia;
 
+// Node does not ship an HTTP/3 server. Sunbridge keeps the QUIC implementation optional so
+// installations that only need HTTPS/WebSocket do not depend on a native addon or WASM runtime.
+let http3FactoryPromise = null;
+async function loadHttp3Factory() {
+  http3FactoryPromise ||= import('@currentspace/http3/node').then((module) => module.createNodeServerFactory);
+  return http3FactoryPromise;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.dirname(__filename);
 const DATA_DIR = process.env.SUNBRIDGE_DATA_DIR ? path.resolve(process.env.SUNBRIDGE_DATA_DIR) : path.join(ROOT, '..', 'data');  // <install>/data next to app/
@@ -49,6 +57,7 @@ const VERSION = '0.4.3';
 const updater = createUpdater({ appDir: ROOT, version: VERSION });
 const DEFAULT_HTTP_PORT = 47989;
 const DEFAULT_HTTPS_PORT = 47984;
+const HTTP3_ALT_SVC_MAX_AGE = 86400;
 const REQUEST_TIMEOUT_MS = 7000;
 const DEFAULT_RTSP_PORT = 48010;
 const RTSP_PROBE_TIMEOUT_MS = 4500;
@@ -118,6 +127,12 @@ const CONTROL_PROTOCOL_ENCRYPTED = 13;
 const INPUT_EVENT_THROTTLE_MS = 1000;
 // Per-session secrets (remote input AES key) kept out of API snapshots.
 const sessionSecrets = new WeakMap();
+
+function http3Port(entry) {
+  if (!entry?.http3?.enabled) return null;
+  const port = entry.http3.port || Number(entry.port) + 1;
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -382,6 +397,17 @@ function refreshCertificates({ forceSelfSigned = false } = {}) {
 function secureContextFor(servername) {
   const picked = pickCertificate(certStore.certificates, servername);
   return (picked && certStore.contexts.get(picked.fingerprint)) || certStore.selfSignedContext;
+}
+
+// The HTTP/3 adapter currently accepts one certificate chain per listener. Use the certificate
+// matching a configured hostname, use the only uploaded certificate when there is one, and fall
+// back to the generated certificate used by the regular SNI listener.
+function http3TlsOptions() {
+  const configuredNames = [...netConfig.allowedHosts, ...netConfig.certificateNames]
+    .map((value) => String(value).replace(/:\d+$/, '').replace(/^\[|\]$/g, ''));
+  const preferred = configuredNames.map((name) => pickCertificate(certStore.certificates, name)).find(Boolean);
+  const certificate = preferred || (certStore.certificates.length === 1 && new Date(certStore.certificates[0].validTo).getTime() > Date.now() ? certStore.certificates[0] : null);
+  return certificate ? { cert: certificate.cert, key: certificate.key } : { cert: certStore.selfSigned.cert, key: certStore.selfSigned.key };
 }
 
 function makeClientCertificate(keyPair) {
@@ -3196,8 +3222,13 @@ async function diagnoseHost(host) {
 
   // The bridge
   const listening = [...listeners.values()];
-  const failedEntries = listening.filter((item) => item.state !== 'listening');
-  add('bridge.entrypoints', 'bridge', failedEntries.length ? 'warn' : 'ok', failedEntries.length ? `入口未启动：${failedEntries.map((item) => `${entryLabel(item.entry)}（${item.error || item.state}）`).join('；')}` : `${listening.length} 个入口在监听：${listening.map((item) => entryLabel(item.entry)).join('；')}`);
+  const failedEntries = listening.filter((item) => item.state !== 'listening' || (item.http3?.enabled && item.http3.state !== 'listening'));
+  const entryDetails = failedEntries.map((item) => {
+    const main = item.state !== 'listening' ? `${entryLabel(item.entry)}（${item.error || item.state}）` : null;
+    const h3 = item.http3?.enabled && item.http3.state !== 'listening' ? `${entryLabel(item.entry)} HTTP/3（${item.http3.error || item.http3.state}）` : null;
+    return [main, h3].filter(Boolean).join('，');
+  });
+  add('bridge.entrypoints', 'bridge', failedEntries.length ? 'warn' : 'ok', failedEntries.length ? `入口未启动：${entryDetails.join('；')}` : `${listening.length} 个入口在监听：${listening.map((item) => entryLabel(item.entry)).join('；')}`);
   const settings = webrtcSettings();
   const support = rtcSupport(settings);
   const udpPort = webrtcTarget(settings, '').port;
@@ -3915,6 +3946,9 @@ function applySecurityHeaders(request, response) {
   response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   const secure = auth.isSecureRequest(request);
   if (secure) response.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  const listener = request.sunbridgeEntry ? listeners.get(request.sunbridgeEntry.id) : null;
+  const advertisedHttp3Port = secure && listener?.http3?.state === 'listening' ? http3Port(request.sunbridgeEntry) : null;
+  if (advertisedHttp3Port) response.setHeader('Alt-Svc', `h3=\":${advertisedHttp3Port}\"; ma=${HTTP3_ALT_SVC_MAX_AGE}`);
   // Everything is served from this origin: no inline or third-party script, no framing. 'self' is spelled
   // out for the media WebSocket too, since older Safari does not let 'self' cover ws(s)://.
   const host = String(request.headers.host || '').replace(/[^\w.:[\]-]/g, '');
@@ -4386,7 +4420,13 @@ function networkSnapshot(request) {
     locked: Boolean(ENV_ENTRYPOINT),
     listeners: netConfig.entrypoints.map((entry) => {
       const state = listeners.get(entry.id);
-      return { id: entry.id, state: state?.state || 'stopped', error: state?.error || null, urls: entrypointUrls(entry) };
+      return {
+        id: entry.id,
+        state: state?.state || 'stopped',
+        error: state?.error || null,
+        urls: entrypointUrls(entry),
+        http3: { enabled: Boolean(entry.http3?.enabled), port: http3Port(entry), state: state?.http3?.state || (entry.http3?.enabled ? 'stopped' : 'disabled'), error: state?.http3?.error || null },
+      };
     }),
     current: {
       entryId: request.sunbridgeEntry?.id || null, host: auth.effectiveHost(request), secure: auth.isSecureRequest(request),
@@ -4405,12 +4445,23 @@ function networkSnapshot(request) {
 }
 
 // Can this process bind bind:port right now (ports it already holds count as free)?
-function portAvailable(bind, port) {
-  for (const state of listeners.values()) if (state.entry.port === port && state.state === 'listening') return Promise.resolve(true);
-  return new Promise((resolve) => {
+async function portAvailable(bind, port, { udp = false } = {}) {
+  for (const state of listeners.values()) {
+    if (state.state === 'listening' && state.entry.port === port && !udp) return true;
+    if (udp && state.http3?.state === 'listening' && state.http3.port === port) return true;
+  }
+  const tcp = await new Promise((resolve) => {
     const probe = net.createServer();
     probe.once('error', (error) => resolve(error.code === 'EADDRINUSE' ? `端口 ${port} 已被其他程序占用` : error.code === 'EACCES' ? `没有权限监听端口 ${port}（1024 以下的端口通常需要管理员权限）` : error.code === 'EADDRNOTAVAIL' ? `这台电脑没有地址 ${bind}` : error.message));
     probe.listen(port, bind, () => probe.close(() => resolve(true)));
+  });
+  if (tcp !== true || !udp) return tcp;
+  return new Promise((resolve) => {
+    const type = String(bind).includes(':') ? 'udp6' : 'udp4';
+    const probe = dgram.createSocket(type);
+    const finish = (result) => { try { probe.close(); } catch { /* already closed */ } resolve(result); };
+    probe.once('error', (error) => finish(error.code === 'EADDRINUSE' ? `端口 ${port} 已被其他程序占用` : error.code === 'EACCES' ? `没有权限监听端口 ${port}` : error.code === 'EADDRNOTAVAIL' ? `这台电脑没有地址 ${bind}` : error.message));
+    probe.bind(port, bind, () => finish(true));
   });
 }
 
@@ -4505,8 +4556,10 @@ async function handleSettingsApi(request, response, pathname, body) {
     const { config, errors } = validateConfig({ ...netConfig, entrypoints: body.config?.entrypoints, allowedHosts: body.config?.allowedHosts });
     if (errors.length) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: errors.join('；'), errors }); return; }
     for (const entry of config.entrypoints) {
-      const available = await portAvailable(entry.bind, entry.port);
-      if (available !== true) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: `${entry.name || entry.bind}:${entry.port}：${available}` }); return; }
+      for (const port of [entry.port, http3Port(entry)].filter(Boolean)) {
+        const available = await portAvailable(entry.bind, port, { udp: port === http3Port(entry) });
+        if (available !== true) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: `${entry.name || entry.bind}:${port}：${available}` }); return; }
+      }
     }
     const previous = { entrypoints: netConfig.entrypoints, allowedHosts: netConfig.allowedHosts };
     const next = { entrypoints: config.entrypoints, allowedHosts: config.allowedHosts };
@@ -4692,9 +4745,63 @@ const handleUpgrade = (request, socket, head) => {
 
 // One listener per entrypoint. An HTTPS entrypoint also answers plain HTTP on the same port with a redirect
 // to https:// (the first byte of a TLS connection is 0x16), so typing http://address:port still works.
-const listeners = new Map(); // entry id -> { entry, key, state, error, server, sockets, isTrustedProxy }
+// HTTP/3 uses a second port because the existing TCP front listener owns the HTTPS port.
+const listeners = new Map(); // entry id -> { entry, key, state, error, server, http3, sockets, isTrustedProxy }
 
-function openListener(entry) {
+async function openHttp3Listener(entry, state, onRequest, onUpgrade) {
+  const port = http3Port(entry);
+  state.http3 = { enabled: true, port, state: 'starting', error: null, server: null };
+  if (!port) {
+    state.http3.state = 'error';
+    state.http3.error = 'HTTP/3 端口无效';
+    return;
+  }
+  if (Number(process.versions.node.split('.')[0]) < 24) {
+    state.http3.state = 'error';
+    state.http3.error = '@currentspace/http3 需要 Node.js 24 或更高版本';
+    LOG.warn('system', 'http3-unavailable', `HTTP/3/QUIC 入口未启动：${entryLabel(entry)}：${state.http3.error}`);
+    return;
+  }
+  try {
+    const createNodeServerFactory = await loadHttp3Factory();
+    const createServer = createNodeServerFactory({
+      ...http3TlsOptions(),
+      allowHTTP1: true,
+      altSvc: false,
+      runtimeMode: 'auto',
+      fallbackPolicy: 'warn-and-fallback',
+      maxBufferedRequestBytes: 1024 * 1024,
+    });
+    const server = createServer(onRequest);
+    state.http3.server = server;
+    server.on('upgrade', onUpgrade);
+    server.on('runtime', (info) => LOG.info('system', 'http3-runtime', `HTTP/3 运行时：${entryLabel(entry)} · ${info?.mode || info?.selectedMode || 'unknown'}`, { entry: entry.id, runtime: info }));
+    let settled = false;
+    await new Promise((resolve, reject) => {
+      server.once('listening', () => {
+        settled = true;
+        state.http3.state = 'listening';
+        LOG.info('system', 'http3-listening', `HTTP/3/QUIC 入口已启动：${entryLabel(entry)}（UDP/TCP ${port}）`);
+        resolve();
+      });
+      server.once('error', (error) => {
+        const message = error.code === 'EADDRINUSE' ? `端口 ${port} 已被其他程序占用` : error.code === 'EACCES' ? `没有权限监听端口 ${port}` : error.code === 'EADDRNOTAVAIL' ? `这台电脑没有地址 ${entry.bind}` : safeError(error);
+        state.http3.state = 'error';
+        state.http3.error = message;
+        if (settled) LOG.error('system', 'http3-error', `HTTP/3/QUIC 入口异常：${entryLabel(entry)}：${message}`);
+        reject(error);
+      });
+      try { server.listen(port, entry.bind); } catch (error) { reject(error); }
+    });
+  } catch (error) {
+    state.http3.state = 'error';
+    state.http3.error ||= safeError(error);
+    try { state.http3.server?.close(); } catch { /* already stopped */ }
+    LOG.warn('system', 'http3-unavailable', `HTTP/3/QUIC 入口未启动：${entryLabel(entry)}：${state.http3.error}`);
+  }
+}
+
+async function openListener(entry) {
   const sockets = new Set();
   const tag = (socket) => { socket.sunbridgeEntry = entry; };
   const onRequest = (request, response) => { request.sunbridgeEntry = entry; void handleRequest(request, response); };
@@ -4733,8 +4840,8 @@ function openListener(entry) {
     front.on('clientError', badRequest);
     front.on('connection', (socket) => { sockets.add(socket); tag(socket); socket.on('close', () => sockets.delete(socket)); });
   }
-  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: front, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
-  return new Promise((resolve) => {
+  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: front, http3: { enabled: false, port: null, state: 'disabled', error: null, server: null }, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
+  await new Promise((resolve) => {
     front.once('error', (error) => {
       state.state = 'error';
       state.error = error.code === 'EADDRINUSE' ? `端口 ${entry.port} 已被其他程序占用` : error.code === 'EACCES' ? `没有权限监听端口 ${entry.port}` : error.code === 'EADDRNOTAVAIL' ? `这台电脑没有地址 ${entry.bind}` : safeError(error);
@@ -4747,14 +4854,18 @@ function openListener(entry) {
       resolve(state);
     });
   });
+  if (state.state === 'listening' && entry.http3?.enabled) await openHttp3Listener(entry, state, onRequest, onUpgrade);
+  return state;
 }
 
 function closeListener(state) {
-  return new Promise((resolve) => {
-    try { state.server.close(() => resolve()); } catch { resolve(); }
-    for (const socket of state.sockets) socket.destroy();
-    setTimeout(resolve, 1500).unref?.();
+  const closeServer = (server) => new Promise((resolve) => {
+    if (!server) { resolve(); return; }
+    try { server.close(() => resolve()); } catch { resolve(); }
   });
+  const closing = [closeServer(state.server), closeServer(state.http3?.server)];
+  for (const socket of state.sockets) socket.destroy();
+  return Promise.race([Promise.all(closing), new Promise((resolve) => setTimeout(resolve, 1500).unref?.())]);
 }
 
 // Bring the running listeners in line with the entrypoint list; unchanged ones are left alone.
