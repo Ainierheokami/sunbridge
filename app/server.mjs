@@ -2720,6 +2720,9 @@ function acceptMediaGateway(request, socket, head) {
 
 function acceptQuicMediaGateway(request, stream) {
   const reject = (status, text) => stream.respondWithBody({ ':status': status, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }, text);
+  let requestUrl;
+  try { requestUrl = new URL(request.url || MEDIA_GATEWAY_PATH, 'https://localhost'); } catch { reject(400, 'Invalid WebTransport URL'); return; }
+  const ticket = consumeQuicTicket(requestUrl.searchParams.get('ticket'), request.sunbridgeEntry?.id || null);
   const refused = gate(request);
   if (refused) {
     reject(refused.status, refused.text);
@@ -2729,11 +2732,12 @@ function acceptQuicMediaGateway(request, stream) {
     reject(403, 'Origin not allowed');
     return;
   }
-  if (!auth.sessionFor(request)) {
+  const login = ticket?.sessionId && auth.sessionActive(ticket.sessionId) ? ticket : auth.sessionFor(request);
+  if (!login) {
     reject(401, 'Login required');
     return;
   }
-  if (activeSession && !auth.allows(request, 'resume', activeSession.id)) {
+  if (activeSession && (ticket ? ticket.canResume === false : !auth.allows(request, 'resume', activeSession.id))) {
     reject(403, 'Two-step verification required');
     return;
   }
@@ -2742,7 +2746,7 @@ function acceptQuicMediaGateway(request, stream) {
     return;
   }
   const client = new QuicMediaGatewayClient(stream, stream.session, activeSession);
-  client.authSessionId = auth.sessionFor(request)?.id || null;
+  client.authSessionId = login.id || login.sessionId || null;
   client.hostHeader = auth.effectiveHost(request) || '';
   stream.respond({ ':status': 200, 'sec-webtransport-http3-draft': 'draft02' });
   mediaGatewayClients.add(client);

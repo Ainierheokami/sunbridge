@@ -303,6 +303,13 @@
       const mediaPreference = this.health?.mediaTransport || 'auto';
       const useQuic = Boolean(video?.canvas && mediaPreference !== 'webrtc' && mediaPreference !== 'websocket' && typeof window.WebTransport === 'function' && this.health?.quic?.available && this.health.quic.mediaPort && this.health.quic.ticket);
       const allowWebrtc = mediaPreference !== 'websocket';
+      if (mediaPreference === 'quic' && !useQuic) {
+        const error = makeError('error.mediaQuicUnavailable', 'HTTP/3 QUIC media is unavailable.', { errorCode: 'MEDIA_QUIC_UNAVAILABLE' });
+        gateway.state = 'failed';
+        onError?.(error);
+        onClose?.({ code: 1003, reason: error.message, wasClean: false, error });
+        return gateway;
+      }
       if (!useQuic && typeof window.WebSocket !== 'function') {
         const error = makeError('error.mediaGatewayUnsupported', 'This browser does not support the media gateway.', { errorCode: 'MEDIA_GATEWAY_UNSUPPORTED' });
         gateway.state = 'unsupported';
