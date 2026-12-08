@@ -321,6 +321,32 @@
       output);
   }
 
+  function mediaTransportCard() {
+    const value = state.network.mediaTransport || 'auto';
+    const select = h('select', {},
+      h('option', { value: 'auto', text: t('access.mediaTransportAuto'), selected: value === 'auto' }),
+      h('option', { value: 'quic', text: t('access.mediaTransportQuic'), selected: value === 'quic' }),
+      h('option', { value: 'webrtc', text: t('access.mediaTransportWebrtc'), selected: value === 'webrtc' }),
+      h('option', { value: 'websocket', text: t('access.mediaTransportWebsocket'), selected: value === 'websocket' }));
+    const output = h('p', { class: 'security-message', role: 'status' });
+    const save = async () => {
+      const password = await askPassword(t('access.mediaTransportTitle'), t('access.mediaTransportSaveCopy'));
+      if (password == null) return;
+      try {
+        const result = await call('/api/settings/media-transport', { password, mediaTransport: select.value });
+        state.network = { ...state.network, ...result };
+        render();
+      } catch (error) { output.textContent = error.message; }
+    };
+    const quic = state.network.listeners?.some((item) => item.http3?.mediaState === 'listening');
+    return card(t('access.mediaTransportTitle'), t('access.mediaTransportCaption'),
+      h('p', { class: 'host-hint', text: t('access.mediaTransportHint') }),
+      h('p', { class: quic ? 'host-hint' : 'security-warning', text: quic ? t('access.mediaTransportQuic') : t('access.http3Hint') }),
+      h('label', { class: 'host-field' }, h('span', { text: t('access.mediaTransport') }), h('div', { class: 'input-shell' }, select)),
+      h('div', { class: 'dialog-actions' }, h('button', { class: 'primary-button', type: 'button', text: t('access.save'), onclick: () => void save() })),
+      output);
+  }
+
   // ----- WebRTC --------------------------------------------------------------------------------------
   function webrtcCard() {
     const info = state.network.webrtc;
@@ -492,7 +518,7 @@
     const view = document.getElementById('accessView');
     if (!view || !state.network) return;
     if (background && state.typing) return;
-    view.replaceChildren(h('div', { class: 'settings-layout' }, currentCard(), entrypointsCard(), hostsCard(), saveBar(), certificatesCard(), nginxCard(), webrtcCard(), idleCard()));
+    view.replaceChildren(h('div', { class: 'settings-layout' }, currentCard(), entrypointsCard(), hostsCard(), saveBar(), certificatesCard(), nginxCard(), mediaTransportCard(), webrtcCard(), idleCard()));
     icons(view);
   }
 

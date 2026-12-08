@@ -4367,6 +4367,7 @@ async function handleApi(request, response, pathname) {
     const entryState = listeners.get(request.sunbridgeEntry?.id);
     jsonResponse(response, 200, {
       ok: true, mode: 'live', version: VERSION, clientId: identity.uniqueId, uptime: process.uptime(), dataDir: DATA_DIR,
+      mediaTransport: netConfig.mediaTransport || 'auto',
       quic: { available: entryState?.http3?.mediaState === 'listening', port: entryState?.http3?.port || null, mediaPort: entryState?.http3?.mediaPort || null, path: MEDIA_GATEWAY_PATH, ticket: issueQuicTicket(request) },
     });
     return;
@@ -4685,6 +4686,7 @@ function entrypointUrls(entry) {
 function networkSnapshot(request) {
   return {
     config: { entrypoints: netConfig.entrypoints, allowedHosts: netConfig.allowedHosts },
+    mediaTransport: netConfig.mediaTransport || 'auto',
     locked: Boolean(ENV_ENTRYPOINT),
     listeners: netConfig.entrypoints.map((entry) => {
       const state = listeners.get(entry.id);
@@ -4852,6 +4854,15 @@ async function handleSettingsApi(request, response, pathname, body) {
     netConfig = { ...netConfig, webrtc };
     saveNetConfig(DATA_DIR, netConfig);
     LOG.info('settings', 'webrtc-changed', `WebRTC 设置已修改：${webrtc.enabled ? '开启' : '关闭'}，UDP 端口 ${webrtc.port || '同入口端口'}，公网地址 ${webrtc.publicAddress || '自动'}，冗余 ${webrtc.fecPercent}%`, fields);
+    jsonResponse(response, 200, { ok: true, ...networkSnapshot(request) });
+    return;
+  }
+  if (pathname === '/api/settings/media-transport') {
+    const mediaTransport = String(body.mediaTransport || '').toLowerCase();
+    if (!['auto', 'quic', 'webrtc', 'websocket'].includes(mediaTransport)) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: '媒体传输策略无效' }); return; }
+    netConfig = { ...netConfig, mediaTransport };
+    saveNetConfig(DATA_DIR, netConfig);
+    LOG.info('settings', 'media-transport-changed', `媒体传输策略已修改：${mediaTransport}`, fields);
     jsonResponse(response, 200, { ok: true, ...networkSnapshot(request) });
     return;
   }

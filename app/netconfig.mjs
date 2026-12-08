@@ -33,7 +33,7 @@ function readJson(file, fallback) {
 }
 
 export function defaultConfig() {
-  return { version: 2, entrypoints: [structuredClone(DEFAULT_ENTRYPOINT)], allowedHosts: [], allowedOrigins: [], certificateNames: [], extraCertificates: [] };
+  return { version: 2, entrypoints: [structuredClone(DEFAULT_ENTRYPOINT)], allowedHosts: [], allowedOrigins: [], certificateNames: [], extraCertificates: [], mediaTransport: 'auto' };
 }
 
 // v1 (one global mode written by the old setup wizard) -> v2 entrypoints. Nothing gets stricter on upgrade.
@@ -55,6 +55,7 @@ export function migrateConfig(old) {
     allowedOrigins: Array.isArray(old.allowedOrigins) ? old.allowedOrigins : [],
     certificateNames: Array.isArray(old.tlsHostnames) ? old.tlsHostnames : [],
     extraCertificates: old.tlsCert && old.tlsKey ? [{ cert: old.tlsCert, key: old.tlsKey }] : [],
+    mediaTransport: 'auto',
   };
 }
 
@@ -216,6 +217,7 @@ export function validateConfig(input, { lenient = false } = {}) {
     allowedOrigins: strings(source.allowedOrigins),
     certificateNames: strings(source.certificateNames),
     extraCertificates: (Array.isArray(source.extraCertificates) ? source.extraCertificates : []).filter((item) => item?.cert && item?.key).map((item) => ({ cert: String(item.cert), key: String(item.key) })).slice(0, 16),
+    mediaTransport: ['auto', 'quic', 'webrtc', 'websocket'].includes(String(source.mediaTransport || '').toLowerCase()) ? String(source.mediaTransport).toLowerCase() : 'auto',
     webrtc: validateWebrtc(source.webrtc, fail),
     idle: validateIdle(source.idle, fail),
   };

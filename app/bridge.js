@@ -300,7 +300,9 @@
         window.setTimeout(() => onOpen?.({ demo: true, protocol: 'demo' }), 0);
         return gateway;
       }
-      const useQuic = Boolean(video?.canvas && typeof window.WebTransport === 'function' && this.health?.quic?.available && this.health.quic.mediaPort && this.health.quic.ticket);
+      const mediaPreference = this.health?.mediaTransport || 'auto';
+      const useQuic = Boolean(video?.canvas && mediaPreference !== 'webrtc' && mediaPreference !== 'websocket' && typeof window.WebTransport === 'function' && this.health?.quic?.available && this.health.quic.mediaPort && this.health.quic.ticket);
+      const allowWebrtc = mediaPreference !== 'websocket';
       if (!useQuic && typeof window.WebSocket !== 'function') {
         const error = makeError('error.mediaGatewayUnsupported', 'This browser does not support the media gateway.', { errorCode: 'MEDIA_GATEWAY_UNSUPPORTED' });
         gateway.state = 'unsupported';
@@ -320,7 +322,7 @@
         // video = { canvas, options, callbacks }: the socket lives in a worker that also decodes and draws the
         // video (media-worker.js); gateway.videoPipeline is its handle. Otherwise a plain WebSocket.
         if (video?.canvas) {
-          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : video.webrtc !== false, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
+          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : allowWebrtc && video.webrtc !== false, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
           gateway.socket = worker.socket;
           gateway.videoPipeline = worker.pipeline;
           gateway.workerControl = worker;
