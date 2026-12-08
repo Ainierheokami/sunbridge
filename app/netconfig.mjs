@@ -180,21 +180,20 @@ export function validateConfig(input, { lenient = false } = {}) {
     if (http3Enabled && raw?.https === false) { fail(`${label}：HTTP/3 需要启用 HTTPS`); if (lenient) continue; }
     if (http3Port !== null && (!Number.isInteger(http3Port) || http3Port < 1 || http3Port > 65535)) { fail(`${label}：HTTP/3 端口必须是 1 到 65535`); if (lenient) continue; }
     if (http3MediaPort !== null && (!Number.isInteger(http3MediaPort) || http3MediaPort < 1 || http3MediaPort > 65535)) { fail(`${label}：QUIC 媒体端口必须是 1 到 65535`); if (lenient) continue; }
-    if (http3Enabled && (http3Port || port + 1) > 65535) { fail(`${label}：HTTP/3 默认端口超出范围，请手动指定端口`); if (lenient) continue; }
-    if (http3Enabled && (http3MediaPort || (http3Port || port + 1) + 1) > 65535) { fail(`${label}：QUIC 媒体默认端口超出范围，请手动指定端口`); if (lenient) continue; }
+    if (http3Enabled && (http3Port || port) > 65535) { fail(`${label}：HTTP/3 默认端口超出范围，请手动指定端口`); if (lenient) continue; }
+    if (http3Enabled && (http3MediaPort || (http3Port || port)) > 65535) { fail(`${label}：QUIC 媒体默认端口超出范围，请手动指定端口`); if (lenient) continue; }
     const trusted = [...new Set((Array.isArray(raw?.proxy?.trusted) ? raw.proxy.trusted : []).map((item) => String(item).trim()).filter(Boolean))].slice(0, 32);
     try { makeAddressMatcher(trusted); } catch (error) { fail(`${label}：${error.message}`); if (lenient) trusted.length = 0; }
     if (proxyEnabled && !trusted.length) fail(`${label}：启用反向代理时至少要填一个代理地址`);
-    entrypoints.push({ id, name: String(raw?.name || '').trim().slice(0, 40), bind, port, https: raw?.https !== false, http3: { enabled: http3Enabled, port: http3Port, mediaPort: http3MediaPort }, proxy: { enabled: proxyEnabled, trusted } });
-    if (http3Enabled && (http3Port || port + 1) === port) fail(`${label}：HTTP/3 端口不能与 HTTPS 入口端口相同`);
-    if (http3Enabled && http3MediaPort !== null && (http3MediaPort === (http3Port || port + 1) || http3MediaPort === port)) fail(`${label}：QUIC 媒体端口不能与其他入口端口相同`);
+    const normalizedMediaPort = http3Enabled ? (http3Port || port) : null;
+    entrypoints.push({ id, name: String(raw?.name || '').trim().slice(0, 40), bind, port, https: raw?.https !== false, http3: { enabled: http3Enabled, port: http3Port || port, mediaPort: normalizedMediaPort }, proxy: { enabled: proxyEnabled, trusted } });
   }
   // Two entrypoints cannot share a port when either listens on all addresses (or both on the same one).
   for (let a = 0; a < entrypoints.length; a += 1) {
     for (let b = a + 1; b < entrypoints.length; b += 1) {
       const x = entrypoints[a]; const y = entrypoints[b];
       const wildcard = (bind) => bind === '0.0.0.0' || bind === '::';
-      const ports = (entry) => [entry.port, ...(entry.http3.enabled ? [entry.http3.port || entry.port + 1, entry.http3.mediaPort || (entry.http3.port || entry.port + 1) + 1] : [])];
+      const ports = (entry) => [entry.port, ...(entry.http3.enabled && (entry.http3.port || entry.port) !== entry.port ? [entry.http3.port] : [])];
       const shared = ports(x).find((port) => ports(y).includes(port));
       if (shared && (x.bind === y.bind || wildcard(x.bind) || wildcard(y.bind))) fail(`入口 ${a + 1} 和入口 ${b + 1} 使用了同一个端口 ${shared}`);
     }

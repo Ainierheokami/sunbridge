@@ -140,7 +140,7 @@ const sessionSecrets = new WeakMap();
 
 function http3Port(entry) {
   if (!entry?.http3?.enabled) return null;
-  const port = entry.http3.port || Number(entry.port) + 1;
+  const port = entry.http3.port || Number(entry.port);
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
 
@@ -148,7 +148,7 @@ function http3MediaPort(entry) {
   const port = http3Port(entry);
   if (!port) return null;
   const configured = entry?.http3?.mediaPort;
-  const mediaPort = configured || port + 1;
+  const mediaPort = configured || port;
   return Number.isInteger(mediaPort) && mediaPort >= 1 && mediaPort <= 65535 ? mediaPort : null;
 }
 
@@ -5028,7 +5028,7 @@ const handleUpgrade = (request, socket, head) => {
 
 // One listener per entrypoint. An HTTPS entrypoint also answers plain HTTP on the same port with a redirect
 // to https:// (the first byte of a TLS connection is 0x16), so typing http://address:port still works.
-// HTTP/3 uses a second port because the existing TCP front listener owns the HTTPS port.
+// When HTTP/3 is enabled, the unified QUIC listener owns the entrypoint port and also serves H1/H2 fallback.
 const listeners = new Map(); // entry id -> { entry, key, state, error, server, http3, sockets, isTrustedProxy }
 
 function webTransportBindAddress(bind, port) {
@@ -5131,7 +5131,10 @@ async function openHttp3Listener(entry, state, onRequest, onUpgrade) {
       });
       try { server.listen(port, entry.bind); } catch (error) { reject(error); }
     });
-    await openNativeWebTransportListener(entry, state, webtransport);
+    if (http3MediaPort(entry) === port) {
+      state.http3.mediaPort = port;
+      state.http3.mediaState = 'listening';
+    } else await openNativeWebTransportListener(entry, state, webtransport);
   } catch (error) {
     state.http3.state = 'error';
     state.http3.error ||= safeError(error);
@@ -5146,6 +5149,15 @@ async function openListener(entry) {
   const onRequest = (request, response) => { request.sunbridgeEntry = entry; void handleRequest(request, response); };
   const onUpgrade = (request, socket, head) => { request.sunbridgeEntry = entry; handleUpgrade(request, socket, head); };
   const badRequest = (error, socket) => { try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch { socket.destroy(); } };
+  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: null, http3: { enabled: false, port: null, mediaPort: null, state: 'disabled', error: null, mediaState: 'disabled', mediaError: null, server: null, mediaServer: null }, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
+  if (entry.https && entry.http3?.enabled) {
+    await openHttp3Listener(entry, state, onRequest, onUpgrade);
+    state.server = state.http3.server;
+    state.state = state.http3.state === 'listening' ? 'listening' : 'error';
+    state.error = state.http3.error;
+    if (state.state === 'listening') LOG.info('system', 'listening', `入口已启动：${entryLabel(entry)}（HTTP/3 与 WebTransport 共用端口 ${entry.port}）`);
+    return state;
+  }
   let front;
   if (entry.https) {
     const secure = https.createServer({ SNICallback: (name, done) => done(null, secureContextFor(name)), cert: certStore.selfSigned.cert, key: certStore.selfSigned.key, minVersion: 'TLSv1.2' }, onRequest);
@@ -5179,7 +5191,7 @@ async function openListener(entry) {
     front.on('clientError', badRequest);
     front.on('connection', (socket) => { sockets.add(socket); tag(socket); socket.on('close', () => sockets.delete(socket)); });
   }
-  const state = { entry, key: JSON.stringify(entry), state: 'starting', error: null, server: front, http3: { enabled: false, port: null, mediaPort: null, state: 'disabled', error: null, mediaState: 'disabled', mediaError: null, server: null, mediaServer: null }, sockets, isTrustedProxy: makeAddressMatcher(entry.proxy.trusted) };
+  state.server = front;
   await new Promise((resolve) => {
     front.once('error', (error) => {
       state.state = 'error';
@@ -5193,7 +5205,6 @@ async function openListener(entry) {
       resolve(state);
     });
   });
-  if (state.state === 'listening' && entry.http3?.enabled) await openHttp3Listener(entry, state, onRequest, onUpgrade);
   return state;
 }
 
