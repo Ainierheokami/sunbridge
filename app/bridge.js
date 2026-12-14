@@ -266,6 +266,25 @@
       return result;
     }
 
+    // Strategy from /api/bridge/health: { order: ['quic', 'webrtc'] (any subset, in preference order), fallback }.
+    // channels: those this browser can use now, in order; first: the one to open (null: WebSocket only).
+    mediaTransportPlan({ canvas = true, skip = [], webrtc = true } = {}) {
+      const strategy = this.health?.mediaTransports;
+      const legacy = this.health?.mediaTransport || 'auto';
+      const order = Array.isArray(strategy?.order) ? strategy.order
+        : legacy === 'quic' ? ['quic'] : legacy === 'webrtc' ? ['webrtc'] : legacy === 'websocket' ? [] : ['quic', 'webrtc'];
+      const fallback = Array.isArray(strategy?.order) ? strategy.fallback !== false || order.length === 0 : legacy !== 'quic';
+      const skipped = new Set(skip || []);
+      const quic = this.health?.quic;
+      const usable = {
+        quic: canvas && typeof window.WebTransport === 'function' && Boolean(quic?.available && quic.mediaPort && quic.ticket),
+        // WebRTC is set up over the WebSocket and runs in the media worker.
+        webrtc: canvas && webrtc && typeof window.RTCPeerConnection === 'function' && typeof window.WebSocket === 'function',
+      };
+      const channels = order.filter((name) => usable[name] && !skipped.has(name));
+      return { order, fallback, channels, first: channels[0] || null };
+    }
+
     mediaGateway({ sessionId, onOpen, onPacket, onMessage, onClose, onError, video = null } = {}) {
       const makeError = (i18nKey, fallback, extra = {}) => {
         const error = new Error(window.t ? window.t(i18nKey) : fallback);
@@ -300,11 +319,17 @@
         window.setTimeout(() => onOpen?.({ demo: true, protocol: 'demo' }), 0);
         return gateway;
       }
-      const mediaPreference = this.health?.mediaTransport || 'auto';
-      const useQuic = Boolean(video?.canvas && mediaPreference !== 'webrtc' && mediaPreference !== 'websocket' && typeof window.WebTransport === 'function' && this.health?.quic?.available && this.health.quic.mediaPort && this.health.quic.ticket);
-      const allowWebrtc = mediaPreference !== 'websocket';
-      if (mediaPreference === 'quic' && !useQuic) {
-        const error = makeError('error.mediaQuicUnavailable', 'HTTP/3 QUIC media is unavailable.', { errorCode: 'MEDIA_QUIC_UNAVAILABLE' });
+      // The bridge's strategy: low-latency channels in order, then (fallback) plain WebSocket. video.skip: channels
+      // this stream already gave up on; video.webrtc false: WebRTC turned off in this browser.
+      const plan = this.mediaTransportPlan({ canvas: Boolean(video?.canvas), skip: video?.skip, webrtc: video?.webrtc !== false });
+      gateway.transportPlan = plan;
+      const useQuic = plan.first === 'quic';
+      const allowWebrtc = plan.channels.includes('webrtc');
+      if (!plan.first && !plan.fallback) {
+        const quicOnly = plan.order.length === 1 && plan.order[0] === 'quic';
+        const error = quicOnly
+          ? makeError('error.mediaQuicUnavailable', 'HTTP/3 QUIC media is unavailable.', { errorCode: 'MEDIA_QUIC_UNAVAILABLE' })
+          : makeError('error.mediaTransportUnavailable', 'None of the allowed media channels could be used.', { errorCode: 'MEDIA_TRANSPORT_UNAVAILABLE' });
         gateway.state = 'failed';
         onError?.(error);
         onClose?.({ code: 1003, reason: error.message, wasClean: false, error });
@@ -329,7 +354,7 @@
         // video = { canvas, options, callbacks }: the socket lives in a worker that also decodes and draws the
         // video (media-worker.js); gateway.videoPipeline is its handle. Otherwise a plain WebSocket.
         if (video?.canvas) {
-          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : allowWebrtc && video.webrtc !== false, webrtcWorked: video.webrtcWorked === true, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
+          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : allowWebrtc, webrtcWorked: video.webrtcWorked === true, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
           gateway.socket = worker.socket;
           gateway.videoPipeline = worker.pipeline;
           gateway.workerControl = worker;

@@ -216,7 +216,7 @@ export function validateConfig(input, { lenient = false } = {}) {
     allowedOrigins: strings(source.allowedOrigins),
     certificateNames: strings(source.certificateNames),
     extraCertificates: (Array.isArray(source.extraCertificates) ? source.extraCertificates : []).filter((item) => item?.cert && item?.key).map((item) => ({ cert: String(item.cert), key: String(item.key) })).slice(0, 16),
-    mediaTransport: ['auto', 'quic', 'webrtc', 'websocket'].includes(String(source.mediaTransport || '').toLowerCase()) ? String(source.mediaTransport).toLowerCase() : 'auto',
+    ...mediaTransportFields(source),
     webrtc: validateWebrtc(source.webrtc, fail),
     idle: validateIdle(source.idle, fail),
   };
@@ -226,6 +226,35 @@ export function validateConfig(input, { lenient = false } = {}) {
 // WebRTC (media over UDP): one UDP port shared by every browser. port null = the first entrypoint's port
 // number (TCP and UDP ports are separate, so the same number works); publicAddress null = the address the
 // browser used for the page, else "host" or "host:port" as the browser should reach the UDP port.
+// Media transport strategy. mediaTransports.order: the low-latency channels to try, first preferred
+// ('quic' = WebTransport over HTTP/3, 'webrtc' = DataChannels set up over the WebSocket); each one that can't be
+// used (or fails) hands over to the next. fallback: then plain WebSocket (TCP), so a stream still plays where
+// UDP is blocked. Without fallback, a stream with none of them working fails instead (WebRTC still needs the
+// WebSocket to set itself up). mediaTransport is the older single choice, kept in step for older pages.
+export const MEDIA_TRANSPORT_CHANNELS = Object.freeze(['quic', 'webrtc']);
+export function normalizeMediaTransports(value, legacy = 'auto') {
+  if (value && typeof value === 'object' && Array.isArray(value.order)) {
+    const order = [...new Set(value.order.map((item) => String(item).toLowerCase()).filter((item) => MEDIA_TRANSPORT_CHANNELS.includes(item)))];
+    return { order, fallback: value.fallback !== false || order.length === 0 };
+  }
+  switch (String(legacy || '').toLowerCase()) {
+    case 'quic': return { order: ['quic'], fallback: false };
+    case 'webrtc': return { order: ['webrtc'], fallback: true };
+    case 'websocket': return { order: [], fallback: true };
+    default: return { order: ['quic', 'webrtc'], fallback: true };
+  }
+}
+export function legacyMediaTransport({ order, fallback }) {
+  if (!order.length) return 'websocket';
+  if (order.length === 1 && order[0] === 'quic' && !fallback) return 'quic';
+  if (order[0] === 'webrtc') return 'webrtc';
+  return 'auto';
+}
+function mediaTransportFields(source) {
+  const mediaTransports = normalizeMediaTransports(source?.mediaTransports, source?.mediaTransport);
+  return { mediaTransport: legacyMediaTransport(mediaTransports), mediaTransports };
+}
+
 export function validateWebrtc(input, fail = () => {}) {
   const source = input && typeof input === 'object' ? input : {};
   const port = source.port == null || source.port === '' ? null : Number(source.port);

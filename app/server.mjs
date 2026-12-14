@@ -24,7 +24,7 @@ import { nodeRuntimeStatus } from './runtime.mjs';
 import {
   loadConfig as loadNetConfig, saveConfig as saveNetConfig, validateConfig, environmentEntrypoint, makeAddressMatcher, isLoopbackAddress,
   hostAllowed, scanCertificates, pickCertificate, storeCertificate, deleteCertificate, nginxSnippet,
-  parseHost, validateWebrtc, validateIdle, DEFAULT_IDLE, DEFAULT_WEBRTC_FEC_PERCENT, DEFAULT_PORT as DEFAULT_ENTRY_PORT,
+  parseHost, validateWebrtc, validateIdle, normalizeMediaTransports, legacyMediaTransport, DEFAULT_IDLE, DEFAULT_WEBRTC_FEC_PERCENT, DEFAULT_PORT as DEFAULT_ENTRY_PORT,
 } from './netconfig.mjs';
 import tls from 'node:tls';
 // The browser's media code (RTP / FEC / frame assembly) also runs here: the bridge assembles video frames itself.
@@ -4440,6 +4440,7 @@ async function handleApi(request, response, pathname) {
     jsonResponse(response, 200, {
       ok: true, mode: 'live', version: VERSION, clientId: identity.uniqueId, uptime: process.uptime(), dataDir: DATA_DIR,
       mediaTransport: netConfig.mediaTransport || 'auto',
+      mediaTransports: netConfig.mediaTransports || normalizeMediaTransports(null, netConfig.mediaTransport),
       quic: { available: entryState?.http3?.mediaState === 'listening', port: entryState?.http3?.port || null, mediaPort: entryState?.http3?.mediaPort || null, path: MEDIA_GATEWAY_PATH, ticket: issueQuicTicket(request) },
     });
     return;
@@ -4759,6 +4760,7 @@ function networkSnapshot(request) {
   return {
     config: { entrypoints: netConfig.entrypoints, allowedHosts: netConfig.allowedHosts },
     mediaTransport: netConfig.mediaTransport || 'auto',
+    mediaTransports: netConfig.mediaTransports || normalizeMediaTransports(null, netConfig.mediaTransport),
     locked: Boolean(ENV_ENTRYPOINT),
     listeners: netConfig.entrypoints.map((entry) => {
       const state = listeners.get(entry.id);
@@ -4931,11 +4933,16 @@ async function handleSettingsApi(request, response, pathname, body) {
     return;
   }
   if (pathname === '/api/settings/media-transport') {
-    const mediaTransport = String(body.mediaTransport || '').toLowerCase();
-    if (!['auto', 'quic', 'webrtc', 'websocket'].includes(mediaTransport)) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: '媒体传输策略无效' }); return; }
-    netConfig = { ...netConfig, mediaTransport };
+    // mediaTransports { order, fallback } (this page); mediaTransport (one word, older pages).
+    const legacy = String(body.mediaTransport || '').toLowerCase();
+    if (!body.mediaTransports && !['auto', 'quic', 'webrtc', 'websocket'].includes(legacy)) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: '媒体传输策略无效' }); return; }
+    if (body.mediaTransports && (typeof body.mediaTransports !== 'object' || !Array.isArray(body.mediaTransports.order))) { jsonResponse(response, 400, { ok: false, errorCode: 'NETWORK_INVALID', error: '媒体传输策略无效' }); return; }
+    const mediaTransports = normalizeMediaTransports(body.mediaTransports, legacy);
+    netConfig = { ...netConfig, mediaTransport: legacyMediaTransport(mediaTransports), mediaTransports };
     saveNetConfig(DATA_DIR, netConfig);
-    LOG.info('settings', 'media-transport-changed', `媒体传输策略已修改：${mediaTransport}`, fields);
+    const names = { quic: 'QUIC', webrtc: 'WebRTC' };
+    const summary = [...mediaTransports.order.map((item) => names[item]), ...(mediaTransports.fallback ? ['WebSocket'] : [])].join(' → ');
+    LOG.info('settings', 'media-transport-changed', `媒体传输策略已修改：${summary}`, fields);
     jsonResponse(response, 200, { ok: true, ...networkSnapshot(request) });
     return;
   }

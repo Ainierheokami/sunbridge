@@ -713,7 +713,13 @@ body:not(.is-streaming) [data-stream-only] { display: none; }
 .stream-audio-prompt small { color: rgba(255, 255, 255, 0.85); font-size: 0.8125rem; font-weight: 400; }
 .stream-hint { position: absolute; bottom: 1.5rem; left: 50%; color: #8e8e93; font-size: 0.8125rem; white-space: nowrap; transform: translateX(-50%); }
 kbd { padding: 0.0625rem 0.375rem; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 4px; color: #d0d0d5; background: rgba(255, 255, 255, 0.06); font-size: 0.75rem; }
-body.is-streaming .app-shell { display: none; }
+body.is-streaming:not(.stream-app-open) .app-shell { display: none; }
+/* "Open all settings" during a stream: the app (settings page) over the stream, which keeps running below. */
+body.is-streaming.stream-app-open .app-shell { position: fixed; inset: 0; z-index: 105; overflow: auto; background: var(--bg); }
+body.stream-app-open .modal-backdrop { z-index: 120; }
+.stream-return-button { position: fixed; left: 50%; bottom: max(1rem, env(safe-area-inset-bottom)); z-index: 110; display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.625rem 1.125rem; border: 0; border-radius: 999px; color: #fff; background: var(--accent, #0a84ff); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font: inherit; font-weight: 600; transform: translateX(-50%); cursor: pointer; }
+.stream-return-button[hidden] { display: none; }
+.stream-return-button .live-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #ff453a; }
 .stream-overlay[data-video-state="playing"] :is(.stream-overlay-top, .stream-center-status) { display: none; }
 /* Header and footer float over the video (position: absolute), leaving the stage the only grid item: one row. */
 .stream-overlay:fullscreen .stream-shell { grid-template-rows: minmax(0, 1fr); }
@@ -1146,3 +1152,13 @@ textarea:focus-visible { border-color: var(--accent); }
 .setting-row small.service-warn { color: var(--orange); }
 .setting-row small.service-new { color: var(--accent-text); }
 @media (max-width: 640px) { .service-row { flex-direction: column; align-items: stretch; } .service-actions { justify-content: flex-start; } }
+
+/* Media transport strategy: ordered channel list. */
+.transport-order { display: grid; gap: 0.375rem; margin: 0.5rem 0; padding: 0; list-style: none; counter-reset: transport; }
+.transport-order li { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.75rem; border: 1px solid var(--border, rgba(127, 127, 127, 0.25)); border-radius: 0.625rem; opacity: 0.6; }
+.transport-order li.is-on { opacity: 1; }
+.transport-order label, .transport-fallback { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; }
+.transport-fallback { margin-top: 0.75rem; }
+.transport-order-actions { display: flex; gap: 0.25rem; }
+.transport-order-actions .icon-button { min-width: 2rem; height: 2rem; }
+.transport-summary { font-weight: 600; }

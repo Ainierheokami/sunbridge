@@ -8,7 +8,7 @@
   <meta name="description" content="Sunbridge — stream a Sunshine host to your browser." />
   <title>Sunbridge / Web Client</title>
   <link rel="icon" type="image/svg+xml" href="assets/sunbridge-icon.svg" />
-  <link rel="stylesheet" href="styles.css?v=20261213" />
+  <link rel="stylesheet" href="styles.css?v=20261214" />
 </head>
 <body>
   <div class="app-shell">
@@ -310,6 +310,8 @@
   <div class="modal-backdrop" id="hostModal" hidden>
     <section class="modal-panel host-panel" role="dialog" aria-modal="true" aria-labelledby="host-modal-title" id="hostPanel"></section>
   </div>
+
+  <button class="stream-return-button" id="streamReturnButton" type="button" data-action="return-to-stream" hidden><span class="live-dot" aria-hidden="true"></span><span data-i18n="stream.returnToStream">Back to stream</span></button>
 
   <aside class="settings-drawer" id="settingsDrawer" aria-label="Quick settings" data-i18n-aria-label="aria.quickSettings" aria-hidden="true">
     <div class="drawer-head"><div><div class="section-overline">QUICK SETTINGS</div><h2>Session defaults</h2></div><button class="icon-button" type="button" data-action="close-settings" aria-label="Close settings" data-i18n-aria-label="aria.closeSettings"><span data-icon="x" aria-hidden="true"></span></button></div>

@@ -1835,6 +1835,25 @@
     resize();
   };
 
+  // WebRTC was the channel the strategy picked and could not be set up on this stream: skip it for the rest of
+  // the stream. Next in the strategy is QUIC: reconnect over it. Nothing left and no WebSocket fallback: end.
+  // (Once WebRTC has carried this stream, a drop is retried by the media worker instead, on the WebSocket.)
+  const webrtcGaveUp = (reason) => {
+    if (state.rtcWorkedThisStream || state.stopping || !state.streamSession) return;
+    if (state.mediaGateway?.transportPlan?.first !== 'webrtc') return;
+    state.transportSkip = [...new Set([...(state.transportSkip || []), 'webrtc'])];
+    const next = bridge.mediaTransportPlan({ canvas: true, skip: state.transportSkip, webrtc: webrtcAllowed() });
+    if (next.first) {
+      // Give the bridge a moment to drop the old socket first (it replaces it anyway).
+      window.setTimeout(() => { if (state.streamSession && !state.stopping) startMediaGateway(state.streamSession); }, 0);
+      return;
+    }
+    if (!next.fallback) {
+      showToast(t('error.mediaTransportUnavailable'), t('transport.webrtcFailed', { reason: reason || '' }), 'warning');
+      void stopStream();
+    }
+  };
+
   const startMediaGateway = (session) => {
     stopMediaGateway();
     const generation = state.mediaGatewayGeneration;
@@ -1954,6 +1973,7 @@
         subscribe: workerAudio ? { audio: false, group: audioGroup } : null,
         webrtc: webrtcAllowed(),
         webrtcWorked: Boolean(state.rtcWorkedThisStream),
+        skip: state.transportSkip || [],
         callbacks: {
           ...videoCallbacks,
           onAudioStats: (stats) => { if (generation === state.mediaGatewayGeneration) state.audioPipeline?.decodeStats?.(stats); },
@@ -1962,6 +1982,7 @@
             state.mediaTransportInfo = info;
             // Remembered for the rest of this stream: a later gateway keeps retrying WebRTC as this one did.
             if (info?.state === 'webrtc') state.rtcWorkedThisStream = true;
+            else if (info?.state === 'websocket' && info.reason !== 'closed') webrtcGaveUp(info.reason);
             queueStreamRender();
           },
           onRtcStats: (stats) => { if (generation === state.mediaGatewayGeneration) { state.rtcRecovered = stats.recovered; queueStreamRender(); } },
@@ -2121,7 +2142,7 @@
       state.inputController = inputApi.createInputController({
         canvas,
         send: (message) => state.mediaGateway?.send?.(message),
-        isEnabled: () => generation === state.mediaGatewayGeneration && !state.stopping && !qs('#streamOverlay')?.hidden && !qs('#settingsDrawer')?.classList.contains('is-open') && inputConnected(),
+        isEnabled: () => generation === state.mediaGatewayGeneration && !state.stopping && !qs('#streamOverlay')?.hidden && !qs('#settingsDrawer')?.classList.contains('is-open') && !document.body.classList.contains('stream-app-open') && inputConnected(),
         shouldCapturePointer: () => localStorage.getItem('sunbridge.setting.capture-pointer') !== 'false',
         onStateChange: () => { queueStreamRender(); state.touchBar?.render(); },
         onQuit: () => { void stopStream(); },
@@ -2701,6 +2722,7 @@
     state.gatewayRetry = 0;
     state.hasPlayedVideo = false;
     state.rtcWorkedThisStream = false;
+    state.transportSkip = [];
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();
@@ -2711,7 +2733,7 @@
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
     state.streamSession = null; state.streamHost = null; state.streamApp = null;
     const overlay = qs('#streamOverlay'); if (overlay) overlay.hidden = true;
-    document.body.style.overflow = ''; document.body.classList.remove('is-streaming');
+    document.body.style.overflow = ''; document.body.classList.remove('is-streaming'); returnToStream();
     renderAll();
     showToast(t('session.ended'), t(reasonKey), 'warning');
   };
@@ -2857,7 +2879,7 @@
       stopSessionEvents();
       stopMediaGateway();
       closeAudioContext();
-      overlay.hidden = true; document.body.style.overflow = ''; document.body.classList.remove('is-streaming'); state.streamSession = null; showToast(t('session.couldNotStart'), errorMessage(error), 'warning');
+      overlay.hidden = true; document.body.style.overflow = ''; document.body.classList.remove('is-streaming'); returnToStream(); state.streamSession = null; showToast(t('session.couldNotStart'), errorMessage(error), 'warning');
     }
   };
 
@@ -2869,6 +2891,7 @@
     state.gatewayRetry = 0;
     state.hasPlayedVideo = false;
     state.rtcWorkedThisStream = false;
+    state.transportSkip = [];
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();
@@ -2883,9 +2906,23 @@
     if (state.streamSession) recordActivity('play', appName, 'activity.sessionEnded', { app: appName });
     state.streamSession = null; state.streamHost = null; state.streamApp = null;
     const overlay = qs('#streamOverlay'); if (overlay) overlay.hidden = true;
-    document.body.style.overflow = ''; document.body.classList.remove('is-streaming'); state.stopping = false; state.activeRemoteSession = null; renderAll(); renderResumeBar(); if (stopError) showToast(t('session.stopFailed'), errorMessage(stopError), 'warning'); else showToast(t('session.ended'), t('session.disconnected', { app: appName }), 'success');
+    document.body.style.overflow = ''; document.body.classList.remove('is-streaming'); returnToStream(); state.stopping = false; state.activeRemoteSession = null; renderAll(); renderResumeBar(); if (stopError) showToast(t('session.stopFailed'), errorMessage(stopError), 'warning'); else showToast(t('session.ended'), t('session.disconnected', { app: appName }), 'success');
   };
 
+  // The app's pages over a running stream ("Open all settings" in the stream's quick settings). Input to the
+  // host pauses meanwhile (see isEnabled), the picture keeps playing underneath.
+  const streamVisible = () => Boolean(state.streamSession) && !qs('#streamOverlay')?.hidden;
+  const showAppOverStream = async () => {
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    // The stream in fullscreen would cover everything else on the page.
+    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch { /* not ours */ } }
+    document.body.classList.add('stream-app-open');
+    const button = qs('#streamReturnButton'); if (button) button.hidden = false;
+  };
+  const returnToStream = () => {
+    document.body.classList.remove('stream-app-open');
+    const button = qs('#streamReturnButton'); if (button) button.hidden = true;
+  };
   const placeSettingsDrawer = () => {
     const drawer = qs('#settingsDrawer');
     const fullscreenStream = document.fullscreenElement?.id === 'streamOverlay' ? document.fullscreenElement : null;
@@ -3107,7 +3144,14 @@
 
   document.addEventListener('click', (event) => {
     const viewTarget = event.target.closest('[data-view-target]');
-    if (viewTarget) { event.preventDefault(); setView(viewTarget.dataset.viewTarget); closeSettings(); return; }
+    if (viewTarget) {
+      event.preventDefault();
+      // During a stream the app is hidden under it: bring it up over the stream (which keeps running) first.
+      if (streamVisible() && !document.body.classList.contains('stream-app-open')) void showAppOverStream();
+      setView(viewTarget.dataset.viewTarget);
+      closeSettings();
+      return;
+    }
     const actionTarget = event.target.closest('[data-action]'); if (!actionTarget) return;
     const action = actionTarget.dataset.action;
     if (action === 'open-pair') openPairModal();
@@ -3122,6 +3166,7 @@
     if (action === 'toggle-fullscreen') void toggleFullscreen();
     if (action === 'toggle-follow-window') toggleFollowWindow();
     if (action === 'cycle-video-fit') cycleVideoFit();
+    if (action === 'return-to-stream') returnToStream();
     if (action === 'toggle-floating') state.touchBar?.togglePanel?.(actionTarget.dataset.panel);
     if (action === 'show-keyboard') showSoftKeyboard();
     if (action === 'send-clipboard') void state.clipboardSync?.sendNow();
@@ -3199,7 +3244,7 @@
     if (event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyS' && !qs('#streamOverlay')?.hidden) { event.preventDefault(); if (!event.repeat) toggleStatsDetail(); }
     if (event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyF' && !qs('#streamOverlay')?.hidden) { event.preventDefault(); if (!event.repeat) cycleVideoFit(); }
   });
-  document.addEventListener('keydown', (event) => { if (event.key !== 'Escape') return; if (!qs('#hostModal')?.hidden) closeHostModal(); else if (!qs('#pairModal')?.hidden) closePairModal(); else if (qs('#settingsDrawer')?.classList.contains('is-open')) closeSettings(); else if (qs('#streamOverlay') && !qs('#streamOverlay').hidden && !(state.inputController && inputConnected())) stopStream(); });
+  document.addEventListener('keydown', (event) => { if (event.key !== 'Escape') return; if (!qs('#hostModal')?.hidden) closeHostModal(); else if (!qs('#pairModal')?.hidden) closePairModal(); else if (qs('#settingsDrawer')?.classList.contains('is-open')) closeSettings(); else if (document.body.classList.contains('stream-app-open')) returnToStream(); else if (qs('#streamOverlay') && !qs('#streamOverlay').hidden && !(state.inputController && inputConnected())) stopStream(); });
   window.addEventListener('sunbridge:locale', () => { applyVideoOptions(); renderAll(); renderHostModal(); applyControlModeUi(); renderReconnect(); renderResumeBar(); });
   // Fullscreen: capture system keys (Win, Alt+Tab, Esc) for the host where the browser allows it.
   document.addEventListener('fullscreenchange', () => {

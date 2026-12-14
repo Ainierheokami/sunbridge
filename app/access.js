@@ -322,18 +322,35 @@
   }
 
   function mediaTransportCard() {
-    const value = state.network.mediaTransport || 'auto';
-    const select = h('select', {},
-      h('option', { value: 'auto', text: t('access.mediaTransportAuto'), selected: value === 'auto' }),
-      h('option', { value: 'quic', text: t('access.mediaTransportQuic'), selected: value === 'quic' }),
-      h('option', { value: 'webrtc', text: t('access.mediaTransportWebrtc'), selected: value === 'webrtc' }),
-      h('option', { value: 'websocket', text: t('access.mediaTransportWebsocket'), selected: value === 'websocket' }));
+    // Strategy: the low-latency channels in preference order (ticked = allowed), then WebSocket as a fallback.
+    const saved = state.network.mediaTransports || { order: ['quic', 'webrtc'], fallback: true };
+    const names = { quic: t('access.mediaTransportQuic'), webrtc: t('access.mediaTransportWebrtc') };
+    const rows = [...saved.order, ...['quic', 'webrtc'].filter((item) => !saved.order.includes(item))]
+      .map((id) => ({ id, enabled: saved.order.includes(id) }));
+    let fallback = saved.fallback !== false;
+    const list = h('ol', { class: 'transport-order' });
+    const fallbackBox = h('input', { type: 'checkbox', checked: fallback, onchange: (event) => { fallback = event.target.checked; draw(); } });
+    const summary = h('p', { class: 'host-hint transport-summary' });
     const output = h('p', { class: 'security-message', role: 'status' });
+    const move = (index, step) => { const [row] = rows.splice(index, 1); rows.splice(index + step, 0, row); draw(); };
+    function draw() {
+      list.replaceChildren(...rows.map((row, index) => h('li', { class: row.enabled ? 'is-on' : '' },
+        h('label', {}, h('input', { type: 'checkbox', checked: row.enabled, onchange: (event) => { row.enabled = event.target.checked; draw(); } }), h('span', { text: names[row.id] })),
+        h('span', { class: 'transport-order-actions' },
+          h('button', { class: 'icon-button', type: 'button', text: '↑', title: t('access.mediaTransportUp'), 'aria-label': `${t('access.mediaTransportUp')} ${names[row.id]}`, disabled: index === 0, onclick: () => move(index, -1) }),
+          h('button', { class: 'icon-button', type: 'button', text: '↓', title: t('access.mediaTransportDown'), 'aria-label': `${t('access.mediaTransportDown')} ${names[row.id]}`, disabled: index === rows.length - 1, onclick: () => move(index, 1) })))));
+      const chain = [...rows.filter((row) => row.enabled).map((row) => row.id === 'quic' ? 'QUIC' : 'WebRTC'), ...(fallback ? ['WebSocket'] : [])];
+      const none = !rows.some((row) => row.enabled) && !fallback;
+      if (none) { fallback = true; fallbackBox.checked = true; return draw(); }
+      summary.textContent = t('access.mediaTransportChain', { chain: chain.join(' → ') });
+    }
+    draw();
     const save = async () => {
       const password = await askPassword(t('access.mediaTransportTitle'), t('access.mediaTransportSaveCopy'));
       if (password == null) return;
       try {
-        const result = await call('/api/settings/media-transport', { password, mediaTransport: select.value });
+        const mediaTransports = { order: rows.filter((row) => row.enabled).map((row) => row.id), fallback };
+        const result = await call('/api/settings/media-transport', { password, mediaTransports });
         state.network = { ...state.network, ...result };
         render();
       } catch (error) { output.textContent = error.message; }
@@ -341,8 +358,11 @@
     const quic = state.network.listeners?.some((item) => item.http3?.mediaState === 'listening');
     return card(t('access.mediaTransportTitle'), t('access.mediaTransportCaption'),
       h('p', { class: 'host-hint', text: t('access.mediaTransportHint') }),
-      h('p', { class: quic ? 'host-hint' : 'security-warning', text: quic ? t('access.mediaTransportQuic') : t('access.http3Hint') }),
-      h('label', { class: 'host-field' }, h('span', { text: t('access.mediaTransport') }), h('div', { class: 'input-shell' }, select)),
+      quic ? null : h('p', { class: 'security-warning', text: t('access.http3Hint') }),
+      list,
+      h('label', { class: 'transport-fallback' }, fallbackBox, h('span', { text: t('access.mediaTransportFallback') })),
+      h('p', { class: 'host-hint', text: t('access.mediaTransportFallbackHint') }),
+      summary,
       h('div', { class: 'dialog-actions' }, h('button', { class: 'primary-button', type: 'button', text: t('access.save'), onclick: () => void save() })),
       output);
   }
