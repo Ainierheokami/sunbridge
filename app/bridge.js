@@ -345,8 +345,10 @@
         return gateway;
       }
       let errorReported = false;
+      let openedOnce = false;
       gateway.socket.onopen = () => {
         if (gateway.closed) return;
+        openedOnce = true;
         if (gateway.socket.protocol && !['sunbridge-media-v1', 'sunbridge-media-quic-v1'].includes(gateway.socket.protocol)) {
           const error = makeError('error.mediaGatewayUnsupported', 'The media gateway protocol is not supported.', { errorCode: 'MEDIA_GATEWAY_UNSUPPORTED' });
           errorReported = true;
@@ -391,14 +393,14 @@
       gateway.socket.onerror = () => {
         if (gateway.closed || errorReported) return;
         errorReported = true;
-        if (useQuic && this.health?.quic) this.health.quic.available = false;
+        if (useQuic && !openedOnce && this.health?.quic) this.health.quic.available = false;
         const error = makeError('error.mediaGatewayFailed', 'The browser media gateway failed.');
         gateway.state = 'failed';
         onError?.(error);
       };
       gateway.socket.onclose = (event) => {
         gateway.state = 'closed';
-        if (useQuic && !gateway.closed && this.health?.quic) this.health.quic.available = false;
+        if (useQuic && !openedOnce && !gateway.closed && this.health?.quic) this.health.quic.available = false;
         const expected = gateway.closed || event.code === 1000;
         if (!expected && !errorReported) {
           const error = makeError('error.mediaGatewayDisconnected', 'The browser media gateway disconnected.', { errorCode: 'MEDIA_GATEWAY_DISCONNECTED', closeCode: event.code });
@@ -407,6 +409,17 @@
         onClose?.({ code: event.code, reason: event.reason || '', wasClean: event.wasClean, expected });
       };
       return gateway;
+    }
+
+    async refreshQuicTicket() {
+      if (this.demo) return null;
+      try {
+        const health = await this.request('/api/bridge/health');
+        this.health = health;
+        return health?.quic || null;
+      } catch {
+        return null;
+      }
     }
 
     sessionEvents({ onEvent, onError } = {}) {

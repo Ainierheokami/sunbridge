@@ -926,7 +926,8 @@
     stream.dataset.gatewayState = gatewayState;
     stream.dataset.decoderState = decoderState;
     stream.dataset.audioDecoderState = audioDecoderState;
-    stream.dataset.videoState = decoderState === 'playing' ? 'playing' : 'pending';
+    const keepPlaying = decoderState === 'playing' || (state.hasPlayedVideo && !state.reconnect && decoderState === 'waiting-keyframe');
+    stream.dataset.videoState = keepPlaying ? 'playing' : 'pending';
     hydrateIcons(stream);
   };
 
@@ -1487,7 +1488,8 @@
       '<p class="hud-footnote">' + esc(t('stats.footnote')) + '</p>';
   };
 
-  const STALL_NOTICE_MS = 3000;
+  const STALL_IDR_PROBE_MS = 3000;
+  const STALL_NOTICE_MS = 8000;
   // No media at all for this long (doubling after each try that brought nothing back, up to the cap) with the
   // socket still looking open: rebuild the gateway. A network switch can leave the socket half dead (pongs
   // still arriving through a proxy, or media on a WebRTC path that died) and nothing else notices. Longer than
@@ -1501,12 +1503,17 @@
       state.stallPackets = state.net.packets;
       state.lastMediaAt = now;
       state.stallReconnects = 0;
+      state.stallIdrRequested = false;
       if (state.reconnect?.source === 'stall') { state.reconnect = null; renderReconnect(); }
       return;
     }
     const silentMs = now - (state.lastMediaAt || now);
     const connected = state.mediaGatewayState === 'connected' && state.streamSession;
     const reconnectAfter = Math.min(STALL_RECONNECT_MAX_MS, STALL_RECONNECT_MS * 2 ** (state.stallReconnects || 0));
+    if (connected && silentMs >= STALL_IDR_PROBE_MS && !state.stallIdrRequested) {
+      state.stallIdrRequested = true;
+      requestIdrFrame();
+    }
     if (connected && silentMs >= reconnectAfter && (!state.reconnect || state.reconnect.source === 'stall')) {
       state.stallReconnects = (state.stallReconnects || 0) + 1;
       dropDeadGateway();
@@ -1574,7 +1581,7 @@
     const now = performance.now();
     const changedAt = state.networkChangedAt;
     if (changedAt && state.lastPongAt >= changedAt) state.networkChangedAt = 0;
-    if ((state.lastPongAt && now - state.lastPongAt > 6000) || (state.networkChangedAt && now - state.networkChangedAt > NETWORK_CHANGE_PONG_MS)) {
+    if ((state.lastPongAt && now - state.lastPongAt > 9000) || (state.networkChangedAt && now - state.networkChangedAt > NETWORK_CHANGE_PONG_MS)) {
       state.lastPongAt = 0;
       state.networkChangedAt = 0;
       dropDeadGateway();
@@ -1876,6 +1883,7 @@
           window.setTimeout(() => { if (generation === state.mediaGatewayGeneration) startMediaGateway(state.streamSession); }, 0);
           return;
         }
+        if ((next.state || next) === 'playing') state.hasPlayedVideo = true;
         if ((next.state || next) === 'playing' && state.videoDecoderState !== 'playing') window.setTimeout(() => { void checkAdaptiveResize(); }, 1000);
         state.videoDecoderState = next.state || next;
         state.videoDecoderError = next.lastError || null;
@@ -2611,7 +2619,8 @@
   // Reconnect. Host side (bridge <-> Sunshine) is handled by the bridge and reported here; browser side
   // (WebSocket to the bridge) retries with backoff and relaunches if the bridge lost the session (restart).
   // ---------------------------------------------------------------------------
-  const GATEWAY_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 15000];
+  const GATEWAY_RETRY_DELAYS_MS = [150, 500, 1000, 2000, 4000, 8000, 15000];
+  const GATEWAY_SILENT_RETRIES = 2;
   const GATEWAY_MAX_RETRIES = 20;
   const renderReconnect = () => {
     const box = qs('#streamReconnect'); if (!box) return;
@@ -2632,7 +2641,7 @@
     const attempt = (state.gatewayRetry || 0) + 1;
     if (attempt > GATEWAY_MAX_RETRIES) { endStreamLocally('reconnect.failed'); return; }
     state.gatewayRetry = attempt;
-    if (state.reconnect?.source !== 'host') { state.reconnect = { source: 'bridge', attempt, max: GATEWAY_MAX_RETRIES }; renderReconnect(); }
+    if (state.reconnect?.source !== 'host' && attempt > GATEWAY_SILENT_RETRIES) { state.reconnect = { source: 'bridge', attempt, max: GATEWAY_MAX_RETRIES }; renderReconnect(); }
     const delay = GATEWAY_RETRY_DELAYS_MS[Math.min(attempt - 1, GATEWAY_RETRY_DELAYS_MS.length - 1)];
     state.gatewayRetryTimer = window.setTimeout(() => { void retryGateway(); }, navigator.onLine === false ? Math.max(delay, 3000) : delay);
   };
@@ -2645,6 +2654,9 @@
       if (state.stopping || !state.streamSession) return;
       if (session && session.id === state.streamSession.id) {
         state.streamSession = { ...state.streamSession, ...session };
+        if (bridge.health?.quic?.available && typeof bridge.refreshQuicTicket === 'function') {
+          await bridge.refreshQuicTicket();
+        }
         startMediaGateway(state.streamSession);
         return;
       }
@@ -2680,6 +2692,7 @@
     window.clearTimeout(state.gatewayRetryTimer);
     state.gatewayRetryTimer = null;
     state.gatewayRetry = 0;
+    state.hasPlayedVideo = false;
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();
@@ -2846,6 +2859,7 @@
     window.clearTimeout(state.gatewayRetryTimer);
     state.gatewayRetryTimer = null;
     state.gatewayRetry = 0;
+    state.hasPlayedVideo = false;
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();
