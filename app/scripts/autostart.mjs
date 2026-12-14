@@ -19,10 +19,12 @@ const powershellString = (value) => `'${value.replace(/['\u2018\u2019\u201A\u201
 
 function windowsAutostart(enable) {
   const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const action = encodePowerShell(`$ErrorActionPreference = 'Stop'\n& ${powershellString(process.execPath)} ${powershellString(MANAGER)} start\nexit $LASTEXITCODE`);
+  // The task runs node.exe itself. Security software (Huorong, for one) blocks a hidden PowerShell started by the
+  // Task Scheduler, and at boot nobody is there to allow it. A task that runs whether or not the user is signed in
+  // shows no window, and node's exit code is the task's result.
   const operation = enable ? String.raw`
 $account = [System.Security.Principal.SecurityIdentifier]::new($ownerSid).Translate([System.Security.Principal.NTAccount]).Value
-$action = New-ScheduledTaskAction -Execute ${powershellString(powershell)} -Argument '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${action}' -WorkingDirectory ${powershellString(APP_DIR)}
+$action = New-ScheduledTaskAction -Execute ${powershellString(process.execPath)} -Argument ${powershellString(`"${MANAGER}" start`)} -WorkingDirectory ${powershellString(APP_DIR)}
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $trigger.Delay = 'PT15S'
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Password -RunLevel Limited
