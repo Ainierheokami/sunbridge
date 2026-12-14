@@ -106,6 +106,33 @@ importScripts('media.js');
       close();
       return;
     }
+    // Type 4: a JSON message in pieces ([id u16][index u8][count u8] + piece). A message with a piece lost is
+    // dropped after a while (the next stats replace it; clipboard content can be sent again).
+    const jsonParts = new Map();
+    const jsonPart = (payload) => {
+      if (payload.length < 5) return;
+      const id = (payload[0] << 8) | payload[1];
+      const index = payload[2];
+      const count = payload[3];
+      if (!count || index >= count) return;
+      const now = Date.now();
+      for (const [key, entry] of jsonParts) if (now - entry.at > 5000) jsonParts.delete(key);
+      let entry = jsonParts.get(id);
+      if (!entry || entry.count !== count) {
+        entry = { count, parts: new Array(count), got: 0, at: now };
+        jsonParts.set(id, entry);
+        while (jsonParts.size > 16) jsonParts.delete(jsonParts.keys().next().value);
+      }
+      if (entry.parts[index]) return;
+      entry.parts[index] = payload.subarray(4);
+      entry.got++;
+      if (entry.got < count) return;
+      jsonParts.delete(id);
+      const bytes = new Uint8Array(entry.parts.reduce((sum, part) => sum + part.length, 0));
+      let offset = 0;
+      for (const part of entry.parts) { bytes.set(part, offset); offset += part.length; }
+      post({ type: 'socket-text', data: new TextDecoder().decode(bytes) });
+    };
     const readDatagrams = async () => {
       const reader = transport.datagrams.readable.getReader();
       try {
@@ -120,6 +147,8 @@ importScripts('media.js');
             post({ type: 'socket-text', data: new TextDecoder().decode(payload) });
           } else if (type === 2) {
             onVideoFragment(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength));
+          } else if (type === 4) {
+            jsonPart(payload);
           } else if (type === 3) {
             handleMedia(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength), Date.now(), 0, payload.byteLength, 'quic');
           }

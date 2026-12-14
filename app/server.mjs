@@ -83,6 +83,12 @@ const QUIC_MEDIA_GATEWAY_PROTOCOL = 'sunbridge-media-quic-v1';
 const QUIC_DATAGRAM_JSON = 1;
 const QUIC_DATAGRAM_VIDEO = 2;
 const QUIC_DATAGRAM_AUDIO = 3;
+// JSON too large for one datagram (the stats, host clipboard text, file lists), in numbered pieces:
+// [message id u16][index u8][count u8] then the piece. The page puts them back together (media-worker.js).
+const QUIC_DATAGRAM_JSON_PART = 4;
+const QUIC_JSON_DATAGRAM_MAX = 1150;
+const QUIC_JSON_PART_BYTES = QUIC_JSON_DATAGRAM_MAX - 4;
+const QUIC_JSON_MAX_PARTS = 255;
 const MEDIA_GATEWAY_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MEDIA_STREAM_IDS = { video: 1, audio: 2, control: 3, videoFrame: 4 };
 const AUDIO_FEC_PAYLOAD_TYPE = 127;
@@ -2029,7 +2035,16 @@ class QuicMediaGatewayClient {
 
   sendJson(value) {
     const body = Buffer.from(JSON.stringify(value), 'utf8');
-    return body.length <= 1150 && this.sendDatagram(QUIC_DATAGRAM_JSON, body);
+    if (body.length <= QUIC_JSON_DATAGRAM_MAX) return this.sendDatagram(QUIC_DATAGRAM_JSON, body);
+    const count = Math.ceil(body.length / QUIC_JSON_PART_BYTES);
+    if (count > QUIC_JSON_MAX_PARTS) return false;
+    this.jsonMessageId = ((this.jsonMessageId || 0) + 1) & 0xffff;
+    for (let index = 0; index < count; index++) {
+      const header = Buffer.from([this.jsonMessageId >> 8, this.jsonMessageId & 0xff, index, count]);
+      const piece = body.subarray(index * QUIC_JSON_PART_BYTES, (index + 1) * QUIC_JSON_PART_BYTES);
+      if (!this.sendDatagram(QUIC_DATAGRAM_JSON_PART, Buffer.concat([header, piece]))) return false;
+    }
+    return true;
   }
 
   mediaBacklogBytes() {
