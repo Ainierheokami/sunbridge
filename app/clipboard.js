@@ -8,7 +8,7 @@
 //     until the host has it; files and images dropped on the stream go the same way (sendDataTransfer).
 //     A single image goes to the host clipboard as a picture (other formats converted to PNG); other files,
 //     several files and folders go to onFiles (files.js: the host can paste them as files), or are refused
-//     with a notice when there is none;
+//     with a notice when there is none; so does an image this browser can't decode or one over MAX_BYTES;
 //   - host -> this device: written to the local clipboard; when the browser refuses (page not focused, no
 //     user gesture yet) it is kept and written on the next focus or click.
 // A fingerprint of the last content sent or received stops it bouncing back and forth.
@@ -247,10 +247,17 @@
       return { files, entries, folders: entries.some((entry) => entry.isDirectory), text: transfer.getData?.('text/plain') || '' };
     }
 
+    // contentOf's answer for an image that can only go as a file.
+    const AS_FILES = Symbol('as-files');
     async function contentOf(snap, manual, current) {
       const image = snap.files.find((file) => file.type.startsWith('image/'));
       if (image && capability.image) {
-        if (image.size > MAX_BYTES) { onNotice('too-large', null, null, image, { size: image.size, max: MAX_BYTES }); return null; }
+        // Too big for the host clipboard as a picture: it can still go as a file the host pastes.
+        if (image.size > MAX_BYTES) {
+          if (onFiles) return AS_FILES;
+          onNotice('too-large', null, null, image, { size: image.size, max: MAX_BYTES });
+          return null;
+        }
         // Converting a large photo takes a moment: show it, and let it be cancelled.
         if (image.type !== 'image/png' && image.size >= PROGRESS_MIN_BYTES) current.progress({ phase: 'prepare', mime: 'image/png', total: image.size });
         try {
@@ -259,7 +266,8 @@
           return { mime: 'image/png', data: png };
         } catch (error) {
           if (error?.name === 'AbortError') throw error;
-          /* a format this browser can't decode */
+          // A format this browser can't decode (PSD, HEIC, TIFF, SVG, RAW…): send the file itself.
+          if (onFiles && snap.files.length) return AS_FILES;
         }
       }
       if (snap.text && capability.text) return { mime: 'text/plain', data: snap.text };
@@ -285,6 +293,10 @@
       const current = beginTransfer('send');
       try {
         const content = await contentOf(snap, manual, current);
+        if (content === AS_FILES) {
+          endTransfer(current);
+          return await onFiles(snap);
+        }
         return content ? await upload(content, manual, current, onAsk) : false;
       } catch (error) {
         if (error?.name === 'AbortError') { if (!current.ended) current.progress({ phase: 'cancelled' }); }
