@@ -641,6 +641,7 @@ body:not(.is-streaming) [data-stream-only] { display: none; }
 .drawer-sharpness > span, .drawer-stream-only > span:first-child { display: grid; gap: 0.125rem; min-width: 0; }
 .drawer-sharpness small, .drawer-stream-only small { color: var(--text-3); font-size: 0.75rem; line-height: 1.35; }
 .drawer-sharpness .toggle { flex: none; }
+.drawer-sharpness select { flex: none; min-width: 7.5rem; }
 .drawer-floating { flex-wrap: wrap; row-gap: 0.5rem; }
 .drawer-floating > span:first-child { flex: 1 1 100%; }
 .drawer-floating-buttons { display: grid; flex: 1 1 100%; grid-template-columns: repeat(3, 1fr); gap: 0.375rem; }
@@ -669,6 +670,8 @@ body:not(.is-streaming) [data-stream-only] { display: none; }
 .stream-mode-button { display: inline-flex; align-items: center; gap: 0.375rem; height: 2rem; padding: 0 0.75rem; border: 0; border-radius: var(--radius-sm); color: #f5f5f7; background: rgba(255, 255, 255, 0.1); font-size: 0.875rem; font-weight: 500; }
 .stream-mode-button:hover { background: rgba(255, 255, 255, 0.16); }
 .stream-mode-button svg { width: 1rem; height: 1rem; }
+/* Phones switch the fill mode in the touch menu; the header has no room for it. */
+@media (pointer: coarse) { #streamFitButton { display: none; } }
 .stream-keyboard-button { display: none; }
 @media (pointer: coarse) { .stream-overlay[data-control-mode="desktop"] .stream-keyboard-button { display: inline-flex; } }
 .stream-end-button { display: inline-flex; align-items: center; gap: 0.375rem; min-height: 2rem; padding: 0 0.75rem; border: 0; border-radius: var(--radius-sm); color: #fff; background: #ff453a; font-size: 0.875rem; font-weight: 600; }
@@ -680,6 +683,12 @@ body:not(.is-streaming) [data-stream-only] { display: none; }
 .stream-overlay[data-video-fit="fill"] .stream-video-canvas { object-fit: fill; }
 .stream-overlay[data-video-fit="cover"] .stream-video-canvas { object-fit: cover; }
 .stream-overlay[data-control-mode="desktop"] .stream-video-canvas { cursor: default; }
+/* HDR: the picture is a <video> under the (then empty, see-through) canvas, which still takes the input. */
+.stream-hdr-video { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: #000; pointer-events: none; }
+.stream-hdr-video[hidden] { display: none; }
+.stream-overlay[data-video-fit="fill"] .stream-hdr-video { object-fit: fill; }
+.stream-overlay[data-video-fit="cover"] .stream-hdr-video { object-fit: cover; }
+.stream-overlay[data-hdr="on"] .stream-video-canvas { background: transparent; }
 .stream-overlay[data-video-state="playing"] .stream-video-canvas { opacity: 1; }
 /* The host draws its pointer into the video: hide this device's over the picture so there aren't two
    (back over the letterbox bars, or when "Show local pointer" is on). */

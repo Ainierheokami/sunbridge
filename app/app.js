@@ -56,7 +56,11 @@
       // clipboardConfirm: MB from which clipboard transfers ask first ('1' | '4' | '16'), or 'never'.
       let saved = {};
       try { saved = JSON.parse(localStorage.getItem('sunbridge.settings.v1') || '{}') || {}; } catch { saved = {}; }
-      return { resolution: 'auto', width: 1920, height: 1080, fps: 60, controlMode: 'auto', bitrateMode: 'auto', codec: 'auto', clipboardConfirm: '4', ...saved };
+      // videoSharpen: off | normal | strong (was the on / off switch sunbridge.setting.video-sharpness).
+      // (How the picture fills the window is sunbridge.setting.video-fit, see videoFit().)
+      let sharpen = 'off';
+      try { if (localStorage.getItem('sunbridge.setting.video-sharpness') === 'true') sharpen = 'normal'; } catch { /* defaults */ }
+      return { resolution: 'auto', width: 1920, height: 1080, fps: 60, controlMode: 'auto', bitrateMode: 'auto', codec: 'auto', clipboardConfirm: '4', videoSharpen: sharpen, ...saved };
     })(),
     activity: [],
     loading: true,
@@ -1617,6 +1621,7 @@
   let refreshVideoDisplay = null;
   let disconnectVideoDisplay = null;
   const stopMediaGateway = () => {
+    stopHdrPresenter();
     disconnectVideoDisplay?.();
     disconnectVideoDisplay = null;
     refreshVideoDisplay = null;
@@ -1706,18 +1711,106 @@
     height: Number(canvas?.dataset.videoHeight) || canvas?.height || 0,
   });
 
+  // HDR. The host encodes 10-bit BT.2020 PQ (HEVC / AV1 Main10). A canvas, 2D or WebGL, would convert the frames
+  // to SDR, so they are shown in a <video> fed by a MediaStreamTrackGenerator (Chrome, Edge), which the
+  // compositor presents in HDR on an HDR screen. The canvas above it stays empty and still takes the input.
+  let hdrPresenter = null;
+  const hdrWanted = () => { try { return localStorage.getItem('sunbridge.setting.hdr') === 'true'; } catch { return false; } };
+  const hdrOutputSupported = () => typeof window.MediaStreamTrackGenerator === 'function' && typeof window.MediaStream === 'function';
+  const hdrDisplay = () => { try { return window.matchMedia('(dynamic-range: high)').matches; } catch { return false; } };
+  const stopHdrPresenter = () => {
+    hdrPresenter?.stop();
+    hdrPresenter = null;
+    const overlay = qs('#streamOverlay'); if (overlay) delete overlay.dataset.hdr;
+  };
+  const startHdrPresenter = () => {
+    stopHdrPresenter();
+    const video = qs('#streamHdrVideo');
+    if (!video || !hdrOutputSupported()) return null;
+    let generator;
+    try { generator = new window.MediaStreamTrackGenerator({ kind: 'video' }); } catch { return null; }
+    const writer = generator.writable.getWriter();
+    video.srcObject = new MediaStream([generator]);
+    video.hidden = false;
+    void video.play?.()?.catch?.(() => { /* muted video: autoplay is allowed */ });
+    const overlay = qs('#streamOverlay'); if (overlay) overlay.dataset.hdr = 'on';
+    let writing = false;
+    let stopped = false;
+    hdrPresenter = {
+      // One frame in flight at most: a frame arriving while the last is still being handed over is dropped,
+      // never queued (queued frames would be latency).
+      write(frame) {
+        if (stopped || writing) { frame.close(); return; }
+        writing = true;
+        writer.write(frame).then(() => { writing = false; }, () => { writing = false; try { frame.close(); } catch { /* closed */ } });
+      },
+      stop() {
+        stopped = true;
+        try { writer.releaseLock(); } catch { /* pending write */ }
+        try { generator.stop(); } catch { /* stopped */ }
+        video.srcObject = null;
+        video.hidden = true;
+      },
+    };
+    return hdrPresenter;
+  };
+  // Codecs this device decodes in hardware at 10 bits for this stream, most efficient first, within the codec
+  // setting (H.264 has no HDR).
+  const hdrDecodableCodecs = async (plan) => {
+    const choice = state.settings.codec || 'auto';
+    const candidates = ['av1', 'hevc'].filter((codec) => choice === 'auto' || choice === codec);
+    const size = { width: Number(plan.width) || 1920, height: Number(plan.height) || 1080, fps: Number(plan.fps) || 60 };
+    const supported = await Promise.all(candidates.map((codec) => probeDecoder(codec, size, 'prefer-hardware', true)));
+    return candidates.filter((codec, index) => supported[index]);
+  };
+  // Launch fields for HDR, or {} with a note why not (once per stream start, not on silent relaunches).
+  const hdrLaunchFields = async (plan, { quiet = false } = {}) => {
+    if (!hdrWanted()) return {};
+    const problem = !hdrOutputSupported() ? 'hdr.noBrowser' : !hdrDisplay() ? 'hdr.noDisplay' : null;
+    const codecs = problem ? [] : await hdrDecodableCodecs(plan);
+    const reason = problem || (codecs.length ? null : 'hdr.noDecoder');
+    if (reason) {
+      if (!quiet) showToast(t('hdr.unavailable'), t(reason), 'warning');
+      return {};
+    }
+    return { hdr: true, hdrCodecs: codecs };
+  };
+  const reportHdrSession = (session, fields) => {
+    if (!fields.hdr) return;
+    if (session?.hdr) showToast(t('hdr.on'), t('hdr.onDetail', { codec: String(session.videoCodec || '').toUpperCase() }), 'success');
+    else showToast(t('hdr.unavailable'), t('hdr.noHost'), 'warning');
+  };
+
+  // Show the fill mode (CSS object-fit on the canvas; the GPU path renders to match) and the picture enhancement
+  // level in the page, and hand them to the video pipeline.
+  const applyVideoOptions = () => {
+    const overlay = qs('#streamOverlay');
+    if (overlay) overlay.dataset.videoFit = videoFit();
+    const fit = qs('#videoFitSelect'); if (fit) fit.value = videoFit();
+    const fitButton = qs('#streamFitButton');
+    if (fitButton) {
+      const mode = t('fit.' + videoFit());
+      fitButton.innerHTML = '<span data-icon="' + (videoFit() === 'contain' ? 'compress' : 'expand') + '" aria-hidden="true"></span><span>' + esc(t('fit.button', { mode })) + '</span>';
+      fitButton.title = t('fit.hint');
+      hydrateIcons(fitButton);
+    }
+    const sharpen = qs('#videoSharpenSelect'); if (sharpen) sharpen.value = ['normal', 'strong'].includes(state.settings.videoSharpen) ? state.settings.videoSharpen : 'off';
+    refreshVideoDisplay?.();
+  };
+
   const observeVideoDisplay = (canvas, pipeline) => {
     let previous;
     const update = (entry) => {
       let display = null;
-      if (qs('[data-toggle="video-sharpness"]')?.getAttribute('aria-pressed') === 'true') {
+      const sharpen = state.settings.videoSharpen;
+      if (sharpen === 'normal' || sharpen === 'strong') {
         const pixels = entry?.devicePixelContentBoxSize?.[0];
         const rect = pixels ? null : canvas.getBoundingClientRect();
         const width = pixels ? pixels.inlineSize : Math.round(rect.width * window.devicePixelRatio);
         const height = pixels ? pixels.blockSize : Math.round(rect.height * window.devicePixelRatio);
-        if (width > 0 && height > 0) display = { width, height };
+        if (width > 0 && height > 0) display = { width, height, fit: videoFit(), sharpen };
       }
-      if (previous?.width === display?.width && previous?.height === display?.height) return;
+      if (previous?.width === display?.width && previous?.height === display?.height && previous?.fit === display?.fit && previous?.sharpen === display?.sharpen) return;
       previous = display;
       pipeline.setDisplay(display);
     };
@@ -1756,8 +1849,16 @@
     // can't: then here, on the main thread.
     const useWorker = Boolean(canvas && mediaApi?.createWorkerSocket && typeof window.Worker === 'function'
       && typeof canvas.transferControlToOffscreen === 'function' && !state.videoWorkerDisabled && videoWorkerAllowed());
-    const videoOptions = { videoCodec: session.videoCodec || 'h264', width: session.width, height: session.height, fps: session.fps };
+    const hdr = Boolean(session.hdr) && Boolean(startHdrPresenter());
+    if (!hdr) stopHdrPresenter();
+    // A canvas kept from an SDR run (main-thread decoding) would hide the HDR <video> under its old picture.
+    if (hdr && canvas && !canvas.dataset.transferred) canvas.width = canvas.width;
+    const videoOptions = { videoCodec: session.videoCodec || 'h264', width: session.width, height: session.height, fps: session.fps, hdr };
     const videoCallbacks = {
+      onVideoFrame: (frame) => {
+        if (generation !== state.mediaGatewayGeneration || !hdrPresenter) { frame.close(); return; }
+        hdrPresenter.write(frame);
+      },
       onStats: (stats) => {
         if (generation !== state.mediaGatewayGeneration || !stats?.width) return;
         canvas.dataset.videoWidth = stats.width;
@@ -1795,7 +1896,7 @@
     if (!mediaApi || typeof mediaApi.createVideoPipeline !== 'function') {
       state.videoDecoderState = 'unsupported';
     } else if (!useWorker) {
-      state.videoPipeline = mediaApi.createVideoPipeline(canvas, { ...videoOptions, ...videoCallbacks });
+      state.videoPipeline = mediaApi.createVideoPipeline(canvas, { ...videoOptions, ...videoCallbacks, frameSink: hdr ? videoCallbacks.onVideoFrame : null });
       state.videoDecoderState = state.videoPipeline.state;
     }
     // With the media worker, audio too: a socket of its own (a video retransmission stall on one TCP
@@ -1883,7 +1984,7 @@
         } else if (message?.type === 'stream-reset') {
           // The bridge rebuilt the host connection (new RTP stream, new keyframe): start the decoders over.
           state.reconnect = null;
-          state.streamSession = { ...(state.streamSession || {}), width: message.width, height: message.height, videoCodec: message.videoCodec || state.streamSession?.videoCodec };
+          state.streamSession = { ...(state.streamSession || {}), width: message.width, height: message.height, videoCodec: message.videoCodec || state.streamSession?.videoCodec, hdr: message.hdr ?? state.streamSession?.hdr };
           renderReconnect();
           renderResolutionButton();
           startMediaGateway(state.streamSession);
@@ -1899,6 +2000,10 @@
           }
         } else if (message?.type === 'rumble') {
           state.inputController?.rumble?.(message);
+        } else if (message?.type === 'hdr') {
+          // The host says whether its display is in HDR mode (Sunshine sends it at start and on every change).
+          if (state.streamSession?.hdr && message.enabled === false && !state.hostHdrOffNoted) { state.hostHdrOffNoted = true; showToast(t('hdr.unavailable'), t('hdr.hostOff'), 'warning'); }
+          if (message.enabled) state.hostHdrOffNoted = false;
         } else if (message?.type === 'termination') {
           state.lastTermination = message.code;
         }
@@ -2136,16 +2241,16 @@
     { pixels: 35651584, rate: 2139095040, hevc: 183, av1: 17, avc: 0x3d },
     { pixels: 35651584, rate: 4278190080, hevc: 186, av1: 18, avc: 0x3e },
   ];
-  const codecProbeString = (codec, width, height, fps) => {
+  const codecProbeString = (codec, width, height, fps, tenBit = false) => {
     const pixels = width * height;
     const level = CODEC_LEVELS.find((entry) => pixels <= entry.pixels && pixels * fps <= entry.rate) || CODEC_LEVELS[CODEC_LEVELS.length - 1];
-    if (codec === 'av1') return 'av01.0.' + String(level.av1).padStart(2, '0') + 'M.08';
-    if (codec === 'hevc') return 'hev1.1.6.L' + level.hevc + '.90';
+    if (codec === 'av1') return 'av01.0.' + String(level.av1).padStart(2, '0') + 'M.' + (tenBit ? '10' : '08');
+    if (codec === 'hevc') return tenBit ? 'hev1.2.4.L' + level.hevc + '.90' : 'hev1.1.6.L' + level.hevc + '.90';
     return 'avc1.6400' + level.avc.toString(16).padStart(2, '0');
   };
-  const probeDecoder = async (codec, size, hardwareAcceleration) => {
+  const probeDecoder = async (codec, size, hardwareAcceleration, tenBit = false) => {
     try {
-      const config = { codec: codecProbeString(codec, size.width, size.height, size.fps), codedWidth: size.width, codedHeight: size.height, hardwareAcceleration, optimizeForLatency: true };
+      const config = { codec: codecProbeString(codec, size.width, size.height, size.fps, tenBit), codedWidth: size.width, codedHeight: size.height, hardwareAcceleration, optimizeForLatency: true };
       return (await window.VideoDecoder?.isConfigSupported?.(config))?.supported === true;
     } catch {
       return false;
@@ -2266,6 +2371,12 @@
     try { localStorage.setItem('sunbridge.setting.video-fit', next); } catch { /* storage blocked */ }
     const stream = qs('#streamOverlay');
     if (stream) stream.dataset.videoFit = next;
+    applyVideoOptions();
+  };
+  const cycleVideoFit = () => {
+    const modes = ['contain', 'cover', 'fill'];
+    setVideoFit(modes[(modes.indexOf(videoFit()) + 1) % modes.length]);
+    showToast(t('fit.changed', { mode: t('fit.' + videoFit()) }), t('fit.hint'));
   };
   const touchDpi = () => {
     let saved = null;
@@ -2544,7 +2655,7 @@
       const host = state.streamHost; const app = state.streamApp;
       const base = state.streamPlan || streamPlan(host, app);
       const plan = await fitToHardwareDecoder(base, host);
-      const fresh = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs: await preferredCodecs(plan), codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
+      const fresh = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs: await preferredCodecs(plan), codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto', ...(await hdrLaunchFields(plan, { quiet: true })) });
       state.streamSession = fresh;
       startSessionEvents();
       void syncDisplayScale();
@@ -2708,8 +2819,11 @@
     applyControlModeUi();
     try {
       const videoCodecs = await preferredCodecs(plan);
-      const session = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs, codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto' });
+      const hdrFields = await hdrLaunchFields(plan);
+      const session = await bridge.launch({ hostId: host.id, address: host.address, hostName: host.name, appId: app.id, appName: app.name, width: plan.width, height: plan.height, fps: plan.fps, keepHostResolution: Boolean(plan.keepHostResolution), bitrateMode: plan.bitrateMode, videoCodecs, codecProbe: state.codecSupport?.[state.codecProbeKey], codecChoice: state.settings.codec || 'auto', ...hdrFields });
       state.streamSession = session;
+      state.hostHdrOffNoted = false;
+      reportHdrSession(session, hdrFields);
       state.activeRemoteSession = null;
       renderResolutionButton();
       void syncDisplayScale();
@@ -2759,12 +2873,21 @@
   const openSettings = () => { const drawer = placeSettingsDrawer(); if (drawer) { drawer.classList.add('is-open'); drawer.setAttribute('aria-hidden', 'false'); } };
   const closeSettings = () => { const drawer = qs('#settingsDrawer'); if (drawer) { drawer.classList.remove('is-open'); drawer.setAttribute('aria-hidden', 'true'); } };
   const toggleSetting = (toggle) => {
-    const isOn = toggle.classList.toggle('is-on');
+    const isOn = !toggle.classList.contains('is-on');
     const setting = toggle.dataset.toggle;
-    toggle.setAttribute('aria-pressed', String(isOn));
+    // The same setting can have a switch on the settings page and one in the quick settings drawer.
+    qsa('[data-toggle="' + setting + '"]').forEach((each) => { each.classList.toggle('is-on', isOn); each.setAttribute('aria-pressed', String(isOn)); });
     if (setting === 'reduce-motion' || setting === 'local-cursor') document.documentElement.classList.toggle(setting, isOn);
-    if (setting === 'video-sharpness') refreshVideoDisplay?.();
     try { localStorage.setItem('sunbridge.setting.' + setting, String(isOn)); } catch { /* private mode */ }
+    // Take effect in a running stream right away: the stats bar shows / hides, a captured pointer is let go.
+    if (setting === 'show-telemetry' && !qs('#streamOverlay')?.hidden) renderHud();
+    if (setting === 'capture-pointer' && !isOn && document.pointerLockElement) document.exitPointerLock?.();
+    if (setting === 'hdr') {
+      const problem = !isOn ? null : !hdrOutputSupported() ? 'hdr.noBrowser' : !hdrDisplay() ? 'hdr.noDisplay' : null;
+      if (problem) showToast(t('hdr.toggleOn'), t(problem), 'warning');
+      else showToast(t(isOn ? 'hdr.toggleOn' : 'hdr.toggleOff'), t('settings.updated'), 'success');
+      return;
+    }
     showToast(isOn ? t('settings.enabled') : t('settings.disabled'), t('settings.updated'), 'success');
   };
   const clearActivity = () => { state.activity = []; saveActivity(); renderActivity(); showToast(t('toast.activityCleared'), t('toast.activityReady')); };
@@ -2975,6 +3098,7 @@
     if (action === 'toggle-control-mode') toggleControlMode();
     if (action === 'toggle-fullscreen') void toggleFullscreen();
     if (action === 'toggle-follow-window') toggleFollowWindow();
+    if (action === 'cycle-video-fit') cycleVideoFit();
     if (action === 'toggle-floating') state.touchBar?.togglePanel?.(actionTarget.dataset.panel);
     if (action === 'show-keyboard') showSoftKeyboard();
     if (action === 'send-clipboard') void state.clipboardSync?.sendNow();
@@ -3030,6 +3154,7 @@
     if (toggle.dataset.toggle === 'reduce-motion') document.documentElement.classList.toggle('reduce-motion', isOn);
     if (toggle.dataset.toggle === 'local-cursor') document.documentElement.classList.toggle('local-cursor', isOn);
   });
+  applyVideoOptions();
   document.addEventListener('change', (event) => {
     const target = event.target;
     if (target.matches('#resolutionSelect')) {
@@ -3039,6 +3164,8 @@
       saveSettings(); renderAll();
     }
     if (target.matches('#controlModeSelect')) { state.settings.controlMode = target.value; saveSettings(); }
+    if (target.matches('#videoFitSelect')) setVideoFit(target.value);
+    if (target.matches('#videoSharpenSelect')) { state.settings.videoSharpen = target.value; saveSettings(); applyVideoOptions(); }
     if (target.matches('#bitrateModeSelect')) { state.settings.bitrateMode = target.value; saveSettings(); }
     if (target.matches('#codecSelect')) { state.settings.codec = target.value; saveSettings(); }
     if (target.matches('#clipboardConfirmSelect')) { state.settings.clipboardConfirm = target.value; saveSettings(); }
@@ -3047,9 +3174,10 @@
   });
   document.addEventListener('keydown', (event) => {
     if (event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyS' && !qs('#streamOverlay')?.hidden) { event.preventDefault(); if (!event.repeat) toggleStatsDetail(); }
+    if (event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyF' && !qs('#streamOverlay')?.hidden) { event.preventDefault(); if (!event.repeat) cycleVideoFit(); }
   });
   document.addEventListener('keydown', (event) => { if (event.key !== 'Escape') return; if (!qs('#hostModal')?.hidden) closeHostModal(); else if (!qs('#pairModal')?.hidden) closePairModal(); else if (qs('#settingsDrawer')?.classList.contains('is-open')) closeSettings(); else if (qs('#streamOverlay') && !qs('#streamOverlay').hidden && !(state.inputController && inputConnected())) stopStream(); });
-  window.addEventListener('sunbridge:locale', () => { renderAll(); renderHostModal(); applyControlModeUi(); renderReconnect(); renderResumeBar(); });
+  window.addEventListener('sunbridge:locale', () => { applyVideoOptions(); renderAll(); renderHostModal(); applyControlModeUi(); renderReconnect(); renderResumeBar(); });
   // Fullscreen: capture system keys (Win, Alt+Tab, Esc) for the host where the browser allows it.
   document.addEventListener('fullscreenchange', () => {
     if (!document.fullscreenElement) navigator.keyboard?.unlock?.(); // enterFullscreen() locks it

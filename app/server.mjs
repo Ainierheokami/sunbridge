@@ -88,7 +88,17 @@ const MEDIA_STREAM_IDS = { video: 1, audio: 2, control: 3, videoFrame: 4 };
 const AUDIO_FEC_PAYLOAD_TYPE = 127;
 // ServerCodecModeSupport bits (GameStream protocol)
 const SCM_HEVC = 0x100;
+const SCM_HEVC_MAIN10 = 0x200;
 const SCM_AV1_MAIN8 = 0x10000;
+const SCM_AV1_MAIN10 = 0x20000;
+// HDR launch parameters, as GameStream clients send them (Sunshine reads hdrMode; the rest are placeholders).
+const HDR_LAUNCH_OPTIONS = {
+  hdrMode: 1,
+  clientHdrCapVersion: 0,
+  clientHdrCapSupportedFlagsInUint32: 0,
+  clientHdrCapMetaDataId: 'NV_STATIC_METADATA_TYPE_1',
+  clientHdrCapDisplayData: '0x0x0x0x0x0x0x0x0x0x0',
+};
 const VIDEO_CODECS = { h264: 0, hevc: 1, av1: 2 };
 // Stop queueing media for a browser that cannot keep up: past this much unsent data, packets are dropped
 // (the browser sees the loss, waits for the next keyframe and requests one) instead of latency growing.
@@ -2654,6 +2664,7 @@ function sendMediaStats() {
       } : null,
       reconnects: session?.reconnects ?? 0,
       videoCodec: session?.videoCodec ?? null,
+      hdr: Boolean(session?.hdr),
       // What the host's clipboard sync accepts right now ({ text, image }), null before RTSP.
       clipboard: session?.clipboard ?? null,
       codecNegotiation: session?.codecNegotiation ?? null,
@@ -3070,8 +3081,9 @@ function buildAnnounceSdp(session, target, videoServerPort) {
     `a=x-ml-video.configuredBitrateKbps:${bitrate}`,
     'a=x-nv-video[0].videoEncoderSlicesPerFrame:1',
     'a=x-nv-video[0].maxNumReferenceFrames:1',
-    'a=x-nv-video[0].encoderCscMode:0',
-    'a=x-nv-video[0].dynamicRangeMode:0',
+    // HDR: BT.2020 limited range ((colorspace 2 << 1) | 0) and 10-bit PQ; SDR: BT.601 limited, 8-bit.
+    `a=x-nv-video[0].encoderCscMode:${session.hdr ? 4 : 0}`,
+    `a=x-nv-video[0].dynamicRangeMode:${session.hdr ? 1 : 0}`,
     'a=x-nv-audio.surround.numChannels:2',
     'a=x-nv-audio.surround.channelMask:3',
     'a=x-nv-audio.surround.enable:0',
@@ -3652,8 +3664,13 @@ async function launchHost(input) {
   // Most efficient codec both sides can do (browser lists what it decodes, in its order of preference).
   // /serverinfo failing here would silently mean "H.264 only": fall back to what the host reported last.
   const hostCodecs = info?.serverCodecModeSupport ?? host.serverInfo?.serverCodecModeSupport ?? 0;
-  const videoCodec = pickVideoCodec(hostCodecs, input.videoCodecs);
-  const codecNegotiation = describeCodecNegotiation(hostCodecs, info ? 'serverinfo' : host.serverInfo ? 'cached' : 'unavailable', input, videoCodec);
+  // HDR: the browser lists the codecs it decodes at 10 bits (and can show HDR at all); the first the host
+  // encodes as Main10 wins. Otherwise (or H.264 only) the stream stays SDR.
+  const hdrCodec = input.hdr === true ? pickHdrCodec(hostCodecs, input.hdrCodecs) : null;
+  const videoCodec = hdrCodec || pickVideoCodec(hostCodecs, input.videoCodecs);
+  const hdr = Boolean(hdrCodec);
+  if (hdr) Object.assign(launchOptions, HDR_LAUNCH_OPTIONS);
+  const codecNegotiation = { ...describeCodecNegotiation(hostCodecs, info ? 'serverinfo' : host.serverInfo ? 'cached' : 'unavailable', input, videoCodec), hdr, hdrRequested: input.hdr === true };
   // Whole frames to the browser (no FEC parity / RTP headers): the encoder may then use the bandwidth FEC took.
   const frameTransport = input.frames === true;
   const encoderScale = frameTransport ? 100 / (100 - ASSUMED_FEC_PERCENT) : 1;
@@ -3680,6 +3697,8 @@ async function launchHost(input) {
     bitrateExplicit: requestedBitrate > 0,
     videoCodec,
     hostCodecs,
+    hdr,
+    hdrRequested: input.hdr === true,
     codecNegotiation,
     frameTransport,
     // 10 ms audio packets halve the packet rate over the internet (GameStream clients do the same on slow links).
@@ -3963,6 +3982,22 @@ async function readRawBody(request, limit) {
 }
 
 // First codec in the browser's order (most efficient it decodes in hardware first) that the host encodes.
+function pickHdrCodec(hostCodecs, browserCodecs) {
+  const hostSupports = { hevc: Boolean(hostCodecs & SCM_HEVC_MAIN10), av1: Boolean(hostCodecs & SCM_AV1_MAIN10) };
+  const list = Array.isArray(browserCodecs) ? browserCodecs.filter((codec) => codec === 'hevc' || codec === 'av1') : [];
+  return list.find((codec) => hostSupports[codec]) || null;
+}
+
+// A codec change (the browser can't keep up) may leave HDR behind: H.264 has no Main10, nor may the next codec.
+function dropHdrIfUnsupported(session) {
+  if (!session.hdr) return;
+  const flags = session.hostCodecs || 0;
+  const main10 = { hevc: Boolean(flags & SCM_HEVC_MAIN10), av1: Boolean(flags & SCM_AV1_MAIN10) }[session.videoCodec];
+  if (main10) return;
+  session.hdr = false;
+  for (const key of Object.keys(HDR_LAUNCH_OPTIONS)) delete session.launchOptions?.[key];
+}
+
 function pickVideoCodec(hostCodecs, browserCodecs) {
   const hostSupports = { h264: true, hevc: Boolean(hostCodecs & SCM_HEVC), av1: Boolean(hostCodecs & SCM_AV1_MAIN8) };
   const list = Array.isArray(browserCodecs) ? browserCodecs.filter((codec) => codec in VIDEO_CODECS) : [];
@@ -3985,7 +4020,7 @@ function describeCodecNegotiation(hostCodecs, hostSource, input, chosen) {
 function codecNegotiationText(negotiation) {
   if (!negotiation) return '';
   const decode = negotiation.decode ? Object.entries(negotiation.decode).map(([codec, mode]) => `${codec}:${mode}`).join(' ') : '未知';
-  return `编码 ${negotiation.chosen}（浏览器解码 ${decode}${negotiation.probeSize ? ` @${negotiation.probeSize}` : ''}，设置 ${negotiation.choice || 'auto'}，浏览器候选 ${negotiation.browser.join('/') || '无'}；主机支持 ${negotiation.host.join('/')}，ServerCodecModeSupport=0x${negotiation.hostFlags.toString(16)}，来源 ${negotiation.hostSource}）`;
+  return `编码 ${negotiation.chosen}${negotiation.hdr ? ' HDR 10-bit' : negotiation.hdrRequested ? '（请求了 HDR，但主机或浏览器不支持 10-bit，按 SDR）' : ''}（浏览器解码 ${decode}${negotiation.probeSize ? ` @${negotiation.probeSize}` : ''}，设置 ${negotiation.choice || 'auto'}，浏览器候选 ${negotiation.browser.join('/') || '无'}；主机支持 ${negotiation.host.join('/')}，ServerCodecModeSupport=0x${negotiation.hostFlags.toString(16)}，来源 ${negotiation.hostSource}）`;
 }
 
 function switchVideoCodec(session, browserCodecs) {
@@ -3994,6 +4029,7 @@ function switchVideoCodec(session, browserCodecs) {
   if (next === session.videoCodec) return;
   const from = session.videoCodec;
   session.videoCodec = next;
+  dropHdrIfUnsupported(session);
   if (session.codecNegotiation) session.codecNegotiation = { ...session.codecNegotiation, chosen: next, switchedFrom: from };
   LOG.info('stream', 'codec-switch', `浏览器无法流畅解码 ${from}，主机改用 ${next} 编码`);
   emitSessionEvent('session-codec', { from, to: next });
@@ -4055,7 +4091,7 @@ function reconnectSession(session, reason, size = null) {
         session.reconnect = null;
         session.lastReconnectAt = new Date().toISOString();
         // A new RTP stream starts (new frame numbers, new keyframe): browsers rebuild their decoders.
-        broadcastGatewayJson(session, { type: 'stream-reset', reason, width: session.width, height: session.height, videoCodec: session.videoCodec });
+        broadcastGatewayJson(session, { type: 'stream-reset', reason, width: session.width, height: session.height, videoCodec: session.videoCodec, hdr: Boolean(session.hdr) });
         emitSessionEvent('session-reconnected', { reason, attempts: state.attempt });
         return true;
       } catch (error) {

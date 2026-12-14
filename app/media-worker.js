@@ -48,6 +48,8 @@ importScripts('media.js');
       onFrame: (frame) => { if (frame?.waitingKeyframe) post({ type: 'video-keyframe-needed' }); },
       onError: (error) => post({ type: 'video-error', name: error?.name || null, message: String(error?.message || error) }),
       onHardwareFallback: ({ codecFamily }) => post({ type: 'video-hardware-fallback', codecFamily }),
+      // HDR: frames go to the page (transferred, not copied), which shows them in a <video>.
+      frameSink: message.video?.hdr ? (frame) => post({ type: 'video-frame', frame }, [frame]) : null,
     });
     statsTimer = setInterval(postStats, STATS_INTERVAL_MS);
     if (message.transport === 'quic') openQuic(message);

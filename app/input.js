@@ -225,7 +225,7 @@
       if (!active()) return;
       // Ctrl+Alt+Shift+Q ends the session, Z toggles mouse capture (the usual GameStream client shortcuts).
       // S toggles the stats overlay; the page handles it, it just must not reach the host.
-      if (event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyS') {
+      if (event.ctrlKey && event.altKey && event.shiftKey && (event.code === 'KeyS' || event.code === 'KeyF')) {
         event.preventDefault();
         return;
       }

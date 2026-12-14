@@ -1183,9 +1183,13 @@
 
   const FRAME_HEADER_BYTES = 12;
 
+  // GPU picture path for a stream shown at another size than it was encoded: scale with Catmull-Rom (clamped
+  // to the nearest source pixels, so no halos around text) or, shrinking a lot, mipmaps; then sharpen at the
+  // screen's own pixels with RCAS (AMD FidelityFX FSR 1), which sharpens real edges up to the local contrast
+  // and leaves flat or noisy areas alone. At 1:1 only the sharpening pass runs.
   function createSharpener() {
     const surface = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(1, 1) : globalThis.document?.createElement('canvas');
-    const gl = surface?.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+    const gl = surface?.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false });
     if (!gl) return null;
     const compile = (type, source) => {
       const shader = gl.createShader(type);
@@ -1194,74 +1198,175 @@
       if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
       return shader;
     };
-    const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
+    const vertexSource = `#version 300 es
       out vec2 uv;
       void main() {
         vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
         gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
         uv = vec2(corner.x, 1.0 - corner.y);
-      }`);
-    const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+      }`;
+    const link = (fragmentSource) => {
+      const vertex = compile(gl.VERTEX_SHADER, vertexSource);
+      const fragment = compile(gl.FRAGMENT_SHADER, fragmentSource);
+      const program = gl.createProgram();
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      return program;
+    };
+    // Pass 1: the visible part of the source (uvOffset, uvScale) onto the output size.
+    const scaleProgram = link(`#version 300 es
       precision highp float;
       uniform sampler2D image;
-      uniform vec2 pixel;
+      uniform vec2 sourceSize;
+      uniform vec2 uvOffset;
+      uniform vec2 uvScale;
+      uniform int bicubic;
       in vec2 uv;
       out vec4 color;
-      const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+      vec3 tap(vec2 at) { return textureLod(image, at, 0.0).rgb; }
       void main() {
-        vec3 rgb = texture(image, uv).rgb;
-        float center = dot(rgb, luma);
-        vec2 horizontal = vec2(pixel.x, 0.0);
-        vec2 vertical = vec2(0.0, pixel.y);
-        float left = dot(texture(image, uv - horizontal).rgb, luma);
-        float right = dot(texture(image, uv + horizontal).rgb, luma);
-        float top = dot(texture(image, uv - vertical).rgb, luma);
-        float bottom = dot(texture(image, uv + vertical).rgb, luma);
-        float low = min(center, min(min(left, right), min(top, bottom)));
-        float high = max(center, max(max(left, right), max(top, bottom)));
-        float strength = 0.55 * smoothstep(0.025, 0.14, high - low);
-        float detail = strength * (center - (left + right + top + bottom) * 0.25);
-        float limited = clamp(detail, max(low - center, -0.065), min(high - center, 0.065));
-        float lower = -min(rgb.r, min(rgb.g, rgb.b));
-        float upper = 1.0 - max(rgb.r, max(rgb.g, rgb.b));
-        color = vec4(rgb + clamp(limited, lower, upper), 1.0);
+        vec2 at = uvOffset + uv * uvScale;
+        if (bicubic == 0) { color = vec4(texture(image, at, -0.5).rgb, 1.0); return; }
+        // Catmull-Rom in 9 bilinear taps (weights of the middle two texels folded into one tap per axis).
+        vec2 position = at * sourceSize;
+        vec2 center = floor(position - 0.5) + 0.5;
+        vec2 f = position - center;
+        vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+        vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+        vec2 w3 = f * f * (-0.5 + 0.5 * f);
+        vec2 w12 = w1 + w2;
+        vec2 p0 = (center - 1.0) / sourceSize;
+        vec2 p3 = (center + 2.0) / sourceSize;
+        vec2 p12 = (center + w2 / w12) / sourceSize;
+        vec3 rgb = (tap(vec2(p0.x, p0.y)) * w0.x + tap(vec2(p12.x, p0.y)) * w12.x + tap(vec2(p3.x, p0.y)) * w3.x) * w0.y
+          + (tap(vec2(p0.x, p12.y)) * w0.x + tap(vec2(p12.x, p12.y)) * w12.x + tap(vec2(p3.x, p12.y)) * w3.x) * w12.y
+          + (tap(vec2(p0.x, p3.y)) * w0.x + tap(vec2(p12.x, p3.y)) * w12.x + tap(vec2(p3.x, p3.y)) * w3.x) * w3.y;
+        // Anti-ringing: stay within the four source pixels around this point.
+        ivec2 base = clamp(ivec2(center - 0.5), ivec2(0), ivec2(sourceSize) - 2);
+        vec3 a = texelFetch(image, base, 0).rgb;
+        vec3 b = texelFetch(image, base + ivec2(1, 0), 0).rgb;
+        vec3 c = texelFetch(image, base + ivec2(0, 1), 0).rgb;
+        vec3 d = texelFetch(image, base + ivec2(1, 1), 0).rgb;
+        color = vec4(clamp(rgb, min(min(a, b), min(c, d)), max(max(a, b), max(c, d))), 1.0);
       }`);
-    const program = gl.createProgram();
-    gl.attachShader(program, vertex);
-    gl.attachShader(program, fragment);
-    gl.linkProgram(program);
-    gl.deleteShader(vertex);
-    gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-    gl.useProgram(program);
-    const pixel = gl.getUniformLocation(program, 'pixel');
-    gl.uniform2f(pixel, 1, 1);
-    const texture = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    // Pass 2: RCAS at output pixels. flip: reading the uploaded frame directly (top row first) at 1:1.
+    const sharpenProgram = link(`#version 300 es
+      precision highp float;
+      uniform sampler2D image;
+      uniform float sharpness;
+      uniform int flip;
+      out vec4 color;
+      vec3 at(ivec2 p, ivec2 size) {
+        p = clamp(p, ivec2(0), size - 1);
+        if (flip == 1) p.y = size.y - 1 - p.y;
+        return texelFetch(image, p, 0).rgb;
+      }
+      float luma(vec3 c) { return c.g + 0.5 * (c.r + c.b); }
+      void main() {
+        ivec2 size = textureSize(image, 0);
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        vec3 b = at(p + ivec2(0, 1), size);
+        vec3 d = at(p - ivec2(1, 0), size);
+        vec3 e = at(p, size);
+        vec3 f = at(p + ivec2(1, 0), size);
+        vec3 h = at(p - ivec2(0, 1), size);
+        vec3 mn4 = min(min(b, d), min(f, h));
+        vec3 mx4 = max(max(b, d), max(f, h));
+        // The strongest negative lobe that keeps the result within [0, 1] for this neighbourhood.
+        vec3 hitMin = mn4 / (4.0 * mx4 + 1e-5);
+        vec3 hitMax = (1.0 - mx4) / (4.0 * mn4 - 4.0 - 1e-5);
+        vec3 lobeRGB = max(-hitMin, hitMax);
+        float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharpness;
+        // Less on isolated specks (compression noise): a centre unlike all four neighbours.
+        float bL = luma(b), dL = luma(d), eL = luma(e), fL = luma(f), hL = luma(h);
+        float range = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+        float noise = clamp(abs(0.25 * (bL + dL + fL + hL) - eL) / max(range, 1e-4), 0.0, 1.0);
+        lobe *= 1.0 - 0.5 * noise;
+        color = vec4(clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0), 1.0);
+      }`);
+    const uniforms = (program, names) => Object.fromEntries(names.map((name) => [name, gl.getUniformLocation(program, name)]));
+    const scaleUniforms = uniforms(scaleProgram, ['image', 'sourceSize', 'uvOffset', 'uvScale', 'bicubic']);
+    const sharpenUniforms = uniforms(sharpenProgram, ['image', 'sharpness', 'flip']);
+    gl.useProgram(scaleProgram);
+    gl.uniform1i(scaleUniforms.image, 0);
+    gl.useProgram(sharpenProgram);
+    gl.uniform1i(sharpenUniforms.image, 0);
+    const makeTexture = () => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      return texture;
+    };
+    const source = makeTexture();
+    const scaled = makeTexture();
+    const framebuffer = gl.createFramebuffer();
+    let scaledWidth = 0;
+    let scaledHeight = 0;
+    let mipmapped = false;
+    let uploaded = null; // { width, height } of the frame in `source`
     const textureLimit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    let lastFrameWidth;
-    let lastFrameHeight;
     return {
-      draw(frame, sourceWidth, sourceHeight, width, height) {
+      // frame: a new picture to upload, or null to draw the last one again (the window changed size).
+      // view: { width, height } of the output, and the visible part of the source as uvOffset / uvScale.
+      draw(frame, sourceWidth, sourceHeight, view, sharpness) {
+        const { width, height } = view;
         if (gl.isContextLost() || Math.max(sourceWidth, sourceHeight, width, height) > textureLimit) return null;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, source);
+        if (frame) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+          if (!uploaded || uploaded.width !== sourceWidth || uploaded.height !== sourceHeight) {
+            if (gl.getError() !== gl.NO_ERROR) return null;
+          }
+          uploaded = { width: sourceWidth, height: sourceHeight };
+          mipmapped = false;
+        } else if (!uploaded || uploaded.width !== sourceWidth || uploaded.height !== sourceHeight) {
+          return null;
+        }
         if (surface.width !== width || surface.height !== height) {
           surface.width = width;
           surface.height = height;
+        }
+        const factor = Math.min(width / (sourceWidth * view.uvScale[0]), height / (sourceHeight * view.uvScale[1]));
+        const direct = width === sourceWidth && height === sourceHeight && view.uvScale[0] === 1 && view.uvScale[1] === 1;
+        // A fresh upload has no mipmaps: with a mipmap filter the texture would read as black.
+        if (direct) gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        else {
+          // Shrinking by more than a quarter: mipmaps against aliasing; otherwise Catmull-Rom.
+          const bicubic = factor >= 0.75;
+          if (!bicubic && !mipmapped) { gl.generateMipmap(gl.TEXTURE_2D); mipmapped = true; }
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, bicubic ? gl.LINEAR : gl.LINEAR_MIPMAP_LINEAR);
+          gl.bindTexture(gl.TEXTURE_2D, scaled);
+          if (scaledWidth !== width || scaledHeight !== height) {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            scaledWidth = width;
+            scaledHeight = height;
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, scaled, 0);
+          gl.bindTexture(gl.TEXTURE_2D, source);
           gl.viewport(0, 0, width, height);
-          gl.uniform2f(pixel, 1 / width, 1 / height);
+          gl.useProgram(scaleProgram);
+          gl.uniform2f(scaleUniforms.sourceSize, sourceWidth, sourceHeight);
+          gl.uniform2f(scaleUniforms.uvOffset, view.uvOffset[0], view.uvOffset[1]);
+          gl.uniform2f(scaleUniforms.uvScale, view.uvScale[0], view.uvScale[1]);
+          gl.uniform1i(scaleUniforms.bicubic, bicubic ? 1 : 0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindTexture(gl.TEXTURE_2D, scaled);
         }
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-        const shrinking = width < sourceWidth || height < sourceHeight;
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, shrinking ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
-        if (shrinking) gl.generateMipmap(gl.TEXTURE_2D);
-        if (sourceWidth !== lastFrameWidth || sourceHeight !== lastFrameHeight) {
-          if (gl.getError() !== gl.NO_ERROR) return null;
-          lastFrameWidth = sourceWidth;
-          lastFrameHeight = sourceHeight;
-        }
+        gl.viewport(0, 0, width, height);
+        gl.useProgram(sharpenProgram);
+        gl.uniform1f(sharpenUniforms.sharpness, sharpness);
+        gl.uniform1i(sharpenUniforms.flip, direct ? 1 : 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         return surface;
       },
@@ -1269,36 +1374,79 @@
     };
   }
 
+  // Strength of the RCAS pass for each "picture enhancement" level.
+  const SHARPEN_LEVELS = { normal: 0.8, strong: 1 };
+  const MAX_PRESENT_PIXELS = 8294400; // 4K: drawing more than this costs more than it shows
+
+  // Output size and visible source area for a display { width, height, fit, sharpen } (device pixels of the
+  // canvas box). contain: the whole picture, letterboxed by the canvas' CSS; cover: the box, the picture's
+  // edges cropped; fill: the box, stretched.
+  function presentationView(display, sourceWidth, sourceHeight) {
+    const fit = display.fit === 'cover' || display.fit === 'fill' ? display.fit : 'contain';
+    let width = display.width;
+    let height = display.height;
+    let uvScale = [1, 1];
+    if (fit === 'contain') {
+      const scale = Math.min(width / sourceWidth, height / sourceHeight);
+      width = sourceWidth * scale;
+      height = sourceHeight * scale;
+    } else if (fit === 'cover') {
+      const scale = Math.max(width / sourceWidth, height / sourceHeight);
+      uvScale = [width / scale / sourceWidth, height / scale / sourceHeight];
+    }
+    const limit = Math.min(1, 4096 / Math.max(width, height), Math.sqrt(MAX_PRESENT_PIXELS / (width * height)));
+    width = Math.max(1, Math.round(width * limit));
+    height = Math.max(1, Math.round(height * limit));
+    // Within a pixel of the source size: draw it 1:1 rather than resample by a fraction of a pixel.
+    if (uvScale[0] === 1 && uvScale[1] === 1 && Math.abs(width - sourceWidth) <= 1 && Math.abs(height - sourceHeight) <= 1) {
+      width = sourceWidth;
+      height = sourceHeight;
+    }
+    return { width, height, uvScale, uvOffset: [(1 - uvScale[0]) / 2, (1 - uvScale[1]) / 2] };
+  }
+
   function createVideoPresentation(target, context) {
     let display = null;
     let sharpener;
+    let last = null; // { width, height } of the last frame that went through the sharpener
+    const sharpenFor = (next) => SHARPEN_LEVELS[next?.sharpen] ?? (next ? SHARPEN_LEVELS.normal : 0);
+    // Through the GPU path when a display is set; null when it isn't available (then plain drawImage).
+    const enhance = (frame, sourceWidth, sourceHeight) => {
+      if (!display) return null;
+      try {
+        if (sharpener === undefined) sharpener = createSharpener();
+        if (!sharpener) return null;
+        const view = presentationView(display, sourceWidth, sourceHeight);
+        const rendered = sharpener.draw(frame, sourceWidth, sourceHeight, view, sharpenFor(display));
+        if (rendered) return rendered;
+        if (frame) { sharpener.close(); sharpener = null; }
+      } catch {
+        sharpener?.close();
+        sharpener = null;
+      }
+      return null;
+    };
+    const show = (image, width, height) => {
+      if (target.width !== width) target.width = width;
+      if (target.height !== height) target.height = height;
+      context.drawImage(image, 0, 0, width, height);
+    };
     return {
-      setDisplay(next) { display = next; },
-      draw(frame, sourceWidth, sourceHeight) {
-        const scale = display ? Math.min(
-          display.width / sourceWidth, display.height / sourceHeight,
-          4096 / Math.max(sourceWidth, sourceHeight), Math.sqrt(8294400 / (sourceWidth * sourceHeight)),
-        ) : 1;
-        const width = Math.max(1, Math.round(sourceWidth * scale));
-        const height = Math.max(1, Math.round(sourceHeight * scale));
-        let image = frame;
-        if (display) {
-          try {
-            if (sharpener === undefined) sharpener = createSharpener();
-            if (sharpener) {
-              const rendered = sharpener.draw(frame, sourceWidth, sourceHeight, width, height);
-              if (rendered) image = rendered;
-              else { sharpener.close(); sharpener = null; }
-            }
-          } catch {
-            sharpener?.close();
-            sharpener = null;
-          }
+      setDisplay(next) {
+        const changed = JSON.stringify(next || null) !== JSON.stringify(display);
+        display = next || null;
+        // Redraw the last picture for the new size right away: a still screen may send no frame for a while.
+        if (changed && display && last) {
+          const rendered = enhance(null, last.width, last.height);
+          if (rendered) show(rendered, rendered.width, rendered.height);
         }
-        if (target.width !== width) target.width = width;
-        if (target.height !== height) target.height = height;
-        context.imageSmoothingQuality = image === frame && display ? 'high' : 'low';
-        context.drawImage(image, 0, 0, width, height);
+      },
+      draw(frame, sourceWidth, sourceHeight) {
+        const rendered = enhance(frame, sourceWidth, sourceHeight);
+        last = rendered ? { width: sourceWidth, height: sourceHeight } : null;
+        context.imageSmoothingQuality = 'high';
+        if (rendered) show(rendered, rendered.width, rendered.height);
+        else show(frame, sourceWidth, sourceHeight);
       },
       close() { sharpener?.close(); },
     };
@@ -1306,6 +1454,8 @@
 
   function createVideoPipeline(canvas, options = {}) {
     const target = canvas || null;
+    const frameSink = typeof options.frameSink === 'function' ? options.frameSink : null;
+    const hdr = options.hdr === true;
     const callbacks = options.callbacks || options;
     const state = {
       state: 'waiting-keyframe',
@@ -1318,7 +1468,7 @@
       lastFrameAt: null,
       lastError: null,
       codecFamily: String(options.videoCodec || 'h264').toLowerCase(),
-      codec: options.codec || ({ hevc: 'hev1.1.6.L120.B0', av1: 'av01.0.08M.08' }[String(options.videoCodec || '').toLowerCase()] || 'avc1.42E01E'),
+      codec: options.codec || ((options.hdr ? { hevc: 'hev1.2.4.L120.B0', av1: 'av01.0.08M.10' } : { hevc: 'hev1.1.6.L120.B0', av1: 'av01.0.08M.08' })[String(options.videoCodec || '').toLowerCase()] || 'avc1.42E01E'),
       format: 'annexb',
       clockRate: Number(options.clockRate) || 90000,
       frameRate: Number(options.fps) || 60,
@@ -1396,7 +1546,23 @@
       refreshScheduled = true;
       raf(onRefresh);
     };
+    // frameSink (HDR): decoded frames go out as they are (the page shows them in a <video>, which keeps their
+    // HDR colours; a canvas would flatten them to SDR). The sink owns the frame.
     const drawNow = (frame) => {
+      if (frameSink) {
+        if (closed) { frame.close(); return; }
+        const width = frame.displayWidth || frame.codedWidth || 1;
+        const height = frame.displayHeight || frame.codedHeight || 1;
+        if (target?.dataset && (state.width !== width || state.height !== height)) {
+          target.dataset.videoWidth = width;
+          target.dataset.videoHeight = height;
+        }
+        state.width = width;
+        state.height = height;
+        state.renderedFrames += 1;
+        try { frameSink(frame); } catch { try { frame.close(); } catch { /* already gone */ } }
+        return;
+      }
       if (!closed) {
         makeCanvas(frame);
         state.renderedFrames += 1;
@@ -1406,7 +1572,7 @@
       frame.close();
     };
     const present = (frame) => {
-      if (!drewThisRefresh) { drawNow(frame); return; }
+      if (frameSink || !drewThisRefresh) { drawNow(frame); return; }
       if (pendingFrame) { pendingFrame.close(); state.skippedFrames += 1; }
       pendingFrame = frame;
       scheduleRefresh();
@@ -1426,7 +1592,8 @@
     const updateDecoderFormat = (info) => {
       if (state.codecFamily !== 'h264') {
         // HEVC (Annex B) and AV1 (OBUs) decode in-band: no description, codec string from the bitstream.
-        if (info?.codec) state.codec = info.codec;
+        // An HDR stream is 10-bit: the AV1 string's bit depth (read here as 8) must say so.
+        if (info?.codec) state.codec = hdr && state.codecFamily === 'av1' ? info.codec.replace(/\.08$/, '.10') : info.codec;
         state.format = state.codecFamily === 'av1' ? 'obu' : 'annexb';
         return;
       }
@@ -1990,6 +2157,11 @@
           if (changed) callbacks.onState?.(stats);
           break;
         }
+        case 'video-frame':
+          // HDR: a decoded frame for the page's <video> (see frameSink in createVideoPipeline).
+          if (callbacks.onVideoFrame) callbacks.onVideoFrame(message.frame);
+          else message.frame?.close?.();
+          break;
         case 'video-keyframe-needed': callbacks.onFrame?.({ keyframe: false, decoded: false, waitingKeyframe: true, info: null }); break;
         case 'video-error': {
           const error = new Error(message.message);
@@ -2160,7 +2332,7 @@
     };
   }
 
-  const api = { createWorkerSocket, createWorkerAudioOutput, MAGIC, VERSION, STREAM_IDS, VIDEO_FLAGS, AUDIO_PAYLOAD_TYPES, FRAME_HEADER_BYTES, recoverShards, createRtcReassembler, createFrameAssembler, parseRtp, parseEnvelope, forEachEnvelope, hevcInfo, hevcCodecString, av1Info, av1CodecString, parseVideoPacket, parseAudioPacket, createVideoPipeline, createAudioPipeline, h264Info, avcCodecString, buildAvcDecoderConfigurationRecord, toAvcSample };
+  const api = { createWorkerSocket, createWorkerAudioOutput, createVideoPresentation, presentationView, MAGIC, VERSION, STREAM_IDS, VIDEO_FLAGS, AUDIO_PAYLOAD_TYPES, FRAME_HEADER_BYTES, recoverShards, createRtcReassembler, createFrameAssembler, parseRtp, parseEnvelope, forEachEnvelope, hevcInfo, hevcCodecString, av1Info, av1CodecString, parseVideoPacket, parseAudioPacket, createVideoPipeline, createAudioPipeline, h264Info, avcCodecString, buildAvcDecoderConfigurationRecord, toAvcSample };
   if (typeof window !== 'undefined') window.SunbridgeMedia = api;
   if (typeof globalThis !== 'undefined') globalThis.SunbridgeMedia = api;
 })();

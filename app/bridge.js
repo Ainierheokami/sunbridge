@@ -213,8 +213,8 @@
       return result.host;
     }
 
-    async launch({ hostName, hostId, address, appName, appId, width = 1920, height = 1080, fps = 60, bitrateMode = 'auto', videoCodecs = ['h264'], codecProbe = null, codecChoice = null }) {
-      const input = { hostName, hostId, address, appName, appId, width, height, fps, bitrateMode, videoCodecs, codecProbe, codecChoice, frames: true };
+    async launch({ hostName, hostId, address, appName, appId, width = 1920, height = 1080, fps = 60, keepHostResolution = false, bitrateMode = 'auto', videoCodecs = ['h264'], codecProbe = null, codecChoice = null, hdr = false, hdrCodecs = [] }) {
+      const input = { hostName, hostId, address, appName, appId, width, height, fps, keepHostResolution, bitrateMode, videoCodecs, codecProbe, codecChoice, hdr, hdrCodecs, frames: true };
       if (this.demo) {
         await wait(360);
         const host = this.getHost(input);

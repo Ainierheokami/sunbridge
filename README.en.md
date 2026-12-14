@@ -93,9 +93,13 @@ Run `./start.sh help` (`start.bat help` on Windows) to see all management comman
 
 > Browsers only enable video decoding, gamepads and pointer lock on HTTPS or localhost, so use HTTPS when connecting from other devices.
 
-Shortcuts: Ctrl+Alt+Shift+Z releases the mouse, Ctrl+Alt+Shift+Q ends the stream, Ctrl+Alt+Shift+S toggles the stream statistics.
+Shortcuts: Ctrl+Alt+Shift+Z releases the mouse, Ctrl+Alt+Shift+Q ends the stream, Ctrl+Alt+Shift+S toggles the stream statistics, Ctrl+Alt+Shift+F cycles how the picture fills the window.
 
-Open **Quick settings → Video sharpening** on the stream toolbar to toggle it live. It is off by default and saved in this browser. It resamples the picture for the display and gently enhances details. Browsers without WebGL 2 use high-quality scaling instead.
+Open **Quick settings → Picture enhancement** on the stream toolbar to change it live (off / standard / strong; off by default, saved in this browser). The GPU resamples the picture for the display with Catmull-Rom (clamped to the neighbouring pixels, so no halos around text), then sharpens with FSR 1 RCAS, which follows local contrast and leaves flat or noisy areas alone. Browsers without WebGL 2 use high-quality scaling instead.
+
+**Fill the window**: when the stream and the window have different shapes, choose fit (black bars), fill (crop edges) or stretch, from the toolbar's Picture button, Quick settings or Ctrl+Alt+Shift+F on a computer, or the touch menu on a phone.
+
+**HDR**: turn it on in Quick settings and the next stream asks for 10-bit HDR (BT.2020 PQ). It needs an HDR screen with system HDR on; Chrome or Edge (the picture is shown in a `<video>`, as a canvas would flatten it to SDR); hardware 10-bit HEVC or AV1 decoding; and a host whose Sunshine and GPU encode Main10, with its display in HDR. If anything is missing, the stream is SDR and the page says why. Picture enhancement is not applied in HDR.
 
 **Settings → Appearance and text** switches between light, dark and system themes and enlarges the text (Large / Extra large); it applies to the current browser only.
 
