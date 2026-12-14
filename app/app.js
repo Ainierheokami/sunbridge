@@ -1953,10 +1953,17 @@
         audio: workerAudio ? { sessionId: session.id, group: audioGroup } : null,
         subscribe: workerAudio ? { audio: false, group: audioGroup } : null,
         webrtc: webrtcAllowed(),
+        webrtcWorked: Boolean(state.rtcWorkedThisStream),
         callbacks: {
           ...videoCallbacks,
           onAudioStats: (stats) => { if (generation === state.mediaGatewayGeneration) state.audioPipeline?.decodeStats?.(stats); },
-          onTransport: (info) => { if (generation === state.mediaGatewayGeneration) { state.mediaTransportInfo = info; queueStreamRender(); } },
+          onTransport: (info) => {
+            if (generation !== state.mediaGatewayGeneration) return;
+            state.mediaTransportInfo = info;
+            // Remembered for the rest of this stream: a later gateway keeps retrying WebRTC as this one did.
+            if (info?.state === 'webrtc') state.rtcWorkedThisStream = true;
+            queueStreamRender();
+          },
           onRtcStats: (stats) => { if (generation === state.mediaGatewayGeneration) { state.rtcRecovered = stats.recovered; queueStreamRender(); } },
         },
       } : null,
@@ -2693,6 +2700,7 @@
     state.gatewayRetryTimer = null;
     state.gatewayRetry = 0;
     state.hasPlayedVideo = false;
+    state.rtcWorkedThisStream = false;
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();
@@ -2860,6 +2868,7 @@
     state.gatewayRetryTimer = null;
     state.gatewayRetry = 0;
     state.hasPlayedVideo = false;
+    state.rtcWorkedThisStream = false;
     state.reconnect = null;
     renderReconnect();
     stopResizeWatcher();

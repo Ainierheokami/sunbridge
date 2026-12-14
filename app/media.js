@@ -1924,7 +1924,9 @@
   // audio = { sessionId, group }: audio gets a socket of its own in the worker (see media-worker.js).
   // transport = 'quic' uses browser WebTransport datagrams; WebSocket remains the compatibility path.
   // webrtc: false keeps QUIC media on its own datagrams instead of negotiating a second UDP path.
-  function createWorkerSocket(url, protocol, canvas, { workerUrl = 'media-worker.js', video = {}, audio = null, webrtc = true, transport: networkTransport = 'websocket', callbacks = {} } = {}) {
+  // webrtcWorked: WebRTC already carried media earlier in this stream (an earlier socket): keep retrying it here
+  // too, as on the socket where it first worked.
+  function createWorkerSocket(url, protocol, canvas, { workerUrl = 'media-worker.js', video = {}, audio = null, webrtc = true, webrtcWorked = false, transport: networkTransport = 'websocket', callbacks = {} } = {}) {
     const worker = new Worker(workerUrl);
     const offscreen = canvas.transferControlToOffscreen();
     canvas.dataset.transferred = 'true';
@@ -1978,6 +1980,11 @@
     const RTC_CONNECT_TIMEOUT_MS = 10000;
     const RTC_RECONNECT_DELAYS_MS = [1000, 2500, 5000, 10000];
     const RTC_DISCONNECTED_GRACE_MS = 12000;
+    // ICE "disconnected" with no video arriving for this long: back to the WebSocket now instead of a frozen
+    // picture for the whole grace period (the path may still recover; WebRTC is retried afterwards).
+    const RTC_STALLED_FAILOVER_MS = 2500;
+    // After RTC_MAX_RESTARTS quick tries: keep trying this often (the network may come back without an event).
+    const RTC_SLOW_RETRY_MS = 30000;
     let rtc = null;
     let rtcStartInFlight = false;
     let rtcRestartTimer = null;
@@ -1985,7 +1992,7 @@
     // Restarted only after it has worked on this socket: a UDP port that was never reachable stays on the
     // WebSocket instead of a new attempt every few seconds. A network change resets the count.
     const RTC_MAX_RESTARTS = 6;
-    let rtcWorked = false;
+    let rtcWorked = webrtcWorked === true;
     let socketClosed = false;
     let fallbackMediaTimer = null;
     const sendJson = (value) => { if (socket.readyState === 1) worker.postMessage({ type: 'send', data: JSON.stringify(value) }); };
@@ -1993,8 +2000,8 @@
     const onNetworkResume = () => {
       if (socketClosed) return;
       if (!rtc) {
-        // Gave up earlier: the new network may let it through.
-        if (rtcWorked && !rtcRestartTimer && rtcReconnectAttempt >= RTC_MAX_RESTARTS) { rtcReconnectAttempt = 0; scheduleRtcRestart('network-change'); }
+        // Retrying slowly: the new network may let it through, so try again soon.
+        if (rtcWorked && rtcReconnectAttempt >= RTC_MAX_RESTARTS) { clearTimeout(rtcRestartTimer); rtcRestartTimer = null; rtcReconnectAttempt = 0; scheduleRtcRestart('network-change'); }
         return;
       }
       const state = rtc.pc.iceConnectionState;
@@ -2005,8 +2012,8 @@
     navigator.connection?.addEventListener?.('change', onNetworkResume);
     document.addEventListener('visibilitychange', onVisibilityChange);
     const scheduleRtcRestart = (reason) => {
-      if (!webrtc || !rtcWorked || rtcReconnectAttempt >= RTC_MAX_RESTARTS || socketClosed || socket.readyState !== 1 || rtcRestartTimer || rtcStartInFlight) return;
-      const delay = RTC_RECONNECT_DELAYS_MS[Math.min(rtcReconnectAttempt, RTC_RECONNECT_DELAYS_MS.length - 1)];
+      if (!webrtc || !rtcWorked || socketClosed || socket.readyState !== 1 || rtcRestartTimer || rtcStartInFlight) return;
+      const delay = rtcReconnectAttempt >= RTC_MAX_RESTARTS ? RTC_SLOW_RETRY_MS : RTC_RECONNECT_DELAYS_MS[Math.min(rtcReconnectAttempt, RTC_RECONNECT_DELAYS_MS.length - 1)];
       rtcReconnectAttempt += 1;
       rtcRestartTimer = setTimeout(() => {
         rtcRestartTimer = null;
@@ -2031,6 +2038,7 @@
       rtc = null;
       clearTimeout(current.timer);
       clearTimeout(current.disconnectTimer);
+      clearInterval(current.stallWatch);
       try { current.pc.close(); } catch { /* closed */ }
       if (tellBridge) sendJson({ type: 'webrtc-close', reason });
       transport('websocket', reason);
@@ -2057,7 +2065,7 @@
         transport('websocket', 'unsupported');
         return;
       }
-      const current = { pc, timer: null, disconnectTimer: null };
+      const current = { pc, timer: null, disconnectTimer: null, stallWatch: null };
       rtc = current;
       rtcStartInFlight = false;
       const monitorState = () => {
@@ -2067,6 +2075,8 @@
         if (ice === 'connected' || ice === 'completed' || connection === 'connected') {
           clearTimeout(current.disconnectTimer);
           current.disconnectTimer = null;
+          clearInterval(current.stallWatch);
+          current.stallWatch = null;
           return;
         }
         if (ice === 'failed' || connection === 'failed' || connection === 'closed') {
@@ -2076,6 +2086,17 @@
         if (ice === 'disconnected' || connection === 'disconnected') {
           clearTimeout(current.disconnectTimer);
           current.disconnectTimer = setTimeout(() => { if (rtc === current) stopRtc('disconnected'); }, RTC_DISCONNECTED_GRACE_MS);
+          // Video still flowing (a brief ICE hiccup): wait out the grace period; stalled: fail over now.
+          if (!current.stallWatch) {
+            let frames = stats.frames ?? 0;
+            let lastProgress = Date.now();
+            current.stallWatch = setInterval(() => {
+              if (rtc !== current) { clearInterval(current.stallWatch); return; }
+              const now = stats.frames ?? 0;
+              if (now !== frames) { frames = now; lastProgress = Date.now(); return; }
+              if (Date.now() - lastProgress >= RTC_STALLED_FAILOVER_MS) stopRtc('stalled');
+            }, 500);
+          }
         }
       };
       current.timer = setTimeout(() => { if (rtc === current) stopRtc('timeout'); }, RTC_CONNECT_TIMEOUT_MS);
@@ -2124,9 +2145,12 @@
             rtc = null;
             clearTimeout(current.timer);
             clearTimeout(current.disconnectTimer);
+            clearInterval(current.stallWatch);
             try { current.pc.close(); } catch { /* closed */ }
             transport('websocket', reason);
             armFallbackWatchdog();
+            // Missing module / turned off stays off; a failed answer is a one-off (a busy port, a bad offer).
+            if (!['module-missing', 'disabled'].includes(reason)) scheduleRtcRestart(reason);
           } else stopRtc(reason, false);
         } else if (message.type === 'webrtc-closed') {
           transport('websocket', reason);

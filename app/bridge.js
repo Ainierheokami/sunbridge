@@ -329,7 +329,7 @@
         // video = { canvas, options, callbacks }: the socket lives in a worker that also decodes and draws the
         // video (media-worker.js); gateway.videoPipeline is its handle. Otherwise a plain WebSocket.
         if (video?.canvas) {
-          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : allowWebrtc && video.webrtc !== false, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
+          const worker = window.SunbridgeMedia.createWorkerSocket(url.toString(), useQuic ? 'sunbridge-media-quic-v1' : 'sunbridge-media-v1', video.canvas, { video: video.options, audio: useQuic ? null : (video.audio || null), webrtc: useQuic ? false : allowWebrtc && video.webrtc !== false, webrtcWorked: video.webrtcWorked === true, transport: useQuic ? 'quic' : 'websocket', callbacks: video.callbacks });
           gateway.socket = worker.socket;
           gateway.videoPipeline = worker.pipeline;
           gateway.workerControl = worker;
