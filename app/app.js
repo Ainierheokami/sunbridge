@@ -2912,17 +2912,23 @@
   // The app's pages over a running stream ("Open all settings" in the stream's quick settings). Input to the
   // host pauses meanwhile (see isEnabled), the picture keeps playing underneath.
   const streamVisible = () => Boolean(state.streamSession) && !qs('#streamOverlay')?.hidden;
-  const showAppOverStream = async () => {
+  const showAppOverStream = () => {
     if (document.pointerLockElement) document.exitPointerLock?.();
-    // The stream in fullscreen would cover everything else on the page.
-    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch { /* not ours */ } }
     document.body.classList.add('stream-app-open');
     const button = qs('#streamReturnButton'); if (button) button.hidden = false;
+    // The phone's back gesture / the browser's back button returns to the stream (popstate below) instead of leaving.
+    try { history.pushState({ sunbridgeOverStream: true }, ''); } catch { /* sandboxed */ }
+    // The stream in fullscreen would cover everything else on the page.
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   };
   const returnToStream = () => {
+    const wasOpen = document.body.classList.contains('stream-app-open');
     document.body.classList.remove('stream-app-open');
     const button = qs('#streamReturnButton'); if (button) button.hidden = true;
+    // Returned with the button or Esc: drop the entry pushed above, so back leaves the page as before.
+    if (wasOpen && history.state?.sunbridgeOverStream) history.back();
   };
+  window.addEventListener('popstate', () => { if (document.body.classList.contains('stream-app-open')) returnToStream(); });
   const placeSettingsDrawer = () => {
     const drawer = qs('#settingsDrawer');
     const fullscreenStream = document.fullscreenElement?.id === 'streamOverlay' ? document.fullscreenElement : null;
@@ -3147,7 +3153,7 @@
     if (viewTarget) {
       event.preventDefault();
       // During a stream the app is hidden under it: bring it up over the stream (which keeps running) first.
-      if (streamVisible() && !document.body.classList.contains('stream-app-open')) void showAppOverStream();
+      if (streamVisible() && !document.body.classList.contains('stream-app-open')) showAppOverStream();
       setView(viewTarget.dataset.viewTarget);
       closeSettings();
       return;
