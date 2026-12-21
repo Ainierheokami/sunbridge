@@ -2809,8 +2809,10 @@
   };
   const renderResumeBar = () => {
     const bar = qs('#sessionResumeBar'); if (!bar) return;
-    const session = state.activeRemoteSession;
-    bar.hidden = !session || Boolean(state.streamSession);
+    // Pages opened over the running stream ("Open all settings"): the bar leads back to it.
+    const overStream = document.body.classList.contains('stream-app-open') && state.streamSession;
+    const session = overStream ? { appName: state.streamApp?.name || state.streamApp, hostName: state.streamHost?.name } : state.activeRemoteSession;
+    bar.hidden = !session || (!overStream && Boolean(state.streamSession));
     if (bar.hidden) return;
     setText('#sessionResumeTitle', t('resume.title'));
     setText('#sessionResumeDetail', t('resume.detail', { app: session.appName || t('common.desktop'), host: session.hostName || '' }));
@@ -2915,7 +2917,7 @@
   const showAppOverStream = () => {
     if (document.pointerLockElement) document.exitPointerLock?.();
     document.body.classList.add('stream-app-open');
-    const button = qs('#streamReturnButton'); if (button) button.hidden = false;
+    renderResumeBar();
     // The phone's back gesture / the browser's back button returns to the stream (popstate below) instead of leaving.
     try { history.pushState({ sunbridgeOverStream: true }, ''); } catch { /* sandboxed */ }
     // The stream in fullscreen would cover everything else on the page.
@@ -2924,7 +2926,7 @@
   const returnToStream = () => {
     const wasOpen = document.body.classList.contains('stream-app-open');
     document.body.classList.remove('stream-app-open');
-    const button = qs('#streamReturnButton'); if (button) button.hidden = true;
+    renderResumeBar();
     // Returned with the button or Esc: drop the entry pushed above, so back leaves the page as before.
     if (wasOpen && history.state?.sunbridgeOverStream) history.back();
   };
@@ -3172,7 +3174,6 @@
     if (action === 'toggle-fullscreen') void toggleFullscreen();
     if (action === 'toggle-follow-window') toggleFollowWindow();
     if (action === 'cycle-video-fit') cycleVideoFit();
-    if (action === 'return-to-stream') returnToStream();
     if (action === 'toggle-floating') state.touchBar?.togglePanel?.(actionTarget.dataset.panel);
     if (action === 'show-keyboard') showSoftKeyboard();
     if (action === 'send-clipboard') void state.clipboardSync?.sendNow();
@@ -3185,8 +3186,11 @@
     if (action === 'files-zip') state.fileTransfer?.download('zip');
     if (action === 'files-folder') void state.fileTransfer?.saveToFolder();
     if (action === 'dismiss-files') { state.fileTransfer?.dismiss(); renderFilesCard(); }
-    if (action === 'resume-session' && state.activeRemoteSession) void resumeStream(state.activeRemoteSession);
-    if (action === 'end-active-session') void (async () => { try { await bridge.stop(); } catch (error) { showToast(t('session.stopFailed'), errorMessage(error), 'warning'); } state.activeRemoteSession = null; renderResumeBar(); })();
+    const overStream = document.body.classList.contains('stream-app-open') && state.streamSession;
+    if (action === 'resume-session' && overStream) returnToStream();
+    else if (action === 'resume-session' && state.activeRemoteSession) void resumeStream(state.activeRemoteSession);
+    if (action === 'end-active-session' && overStream) stopStream();
+    else if (action === 'end-active-session') void (async () => { try { await bridge.stop(); } catch (error) { showToast(t('session.stopFailed'), errorMessage(error), 'warning'); } state.activeRemoteSession = null; renderResumeBar(); })();
     if (action === 'host-unpair') void handleHostUnpair(actionTarget);
     if (action === 'host-delete') void handleHostDelete(actionTarget);
     if (action === 'pair-existing') pairExistingHost();

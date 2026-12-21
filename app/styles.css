@@ -717,19 +717,6 @@ body.is-streaming:not(.stream-app-open) .app-shell { display: none; }
 /* "Open all settings" during a stream: the app (settings page) over the stream, which keeps running below. */
 body.is-streaming.stream-app-open .app-shell { position: fixed; inset: 0; z-index: 105; overflow: auto; background: var(--bg); }
 body.stream-app-open .modal-backdrop { z-index: 120; }
-/* In the top bar, not floating at the bottom: a phone browser's bottom toolbar can cover the bottom of the page. */
-.stream-return-button { display: inline-flex; flex: none; align-items: center; gap: 0.5rem; height: 2.125rem; margin-right: auto; padding: 0 0.875rem; border: 0; border-radius: 999px; color: #fff; background: var(--accent, #0a84ff); font: inherit; font-size: 0.875rem; font-weight: 600; white-space: nowrap; cursor: pointer; }
-.stream-return-button[hidden] { display: none; }
-body.stream-app-open .topbar-context { display: none; }
-/* Also first in the sidebar, where people look to move between pages. The phone's bottom bar has no room: the top bar has it. */
-.nav-return-stream { display: none; }
-body.stream-app-open .nav-return-stream { display: grid; margin-bottom: 0.25rem; color: #fff; background: var(--accent, #0a84ff); font-weight: 600; }
-body.stream-app-open .nav-return-stream:hover { background: var(--accent, #0a84ff); filter: brightness(1.08); }
-.nav-return-stream .nav-icon { color: #fff; }
-@media (max-width: 680px) { body.stream-app-open .nav-return-stream { display: none; } }
-/* Narrow phones: room for the button; the language can be changed when not streaming. */
-@media (max-width: 26.25rem) { body.stream-app-open .language-picker { display: none; } }
-.stream-return-button .live-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #ff453a; }
 .stream-overlay[data-video-state="playing"] :is(.stream-overlay-top, .stream-center-status) { display: none; }
 /* Header and footer float over the video (position: absolute), leaving the stage the only grid item: one row. */
 .stream-overlay:fullscreen .stream-shell { grid-template-rows: minmax(0, 1fr); }
