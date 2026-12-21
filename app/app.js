@@ -3199,7 +3199,16 @@
     if (action === 'logout') void (async () => { if (state.streamSession) await stopStream(); await bridge.logout(); })();
     if (action === 'enable-audio') void resumeAudio();
     if (action === 'connect') closeHostModal();
-    if (action === 'connect') openStream(actionTarget.dataset.host, actionTarget.dataset.app, actionTarget.dataset.appId);
+    if (action === 'connect') {
+      // The app is open over a running stream: the button of what is streaming goes back to it; anything else would start a second stream.
+      if (document.body.classList.contains('stream-app-open') && state.streamSession) {
+        const host = hostByRef(actionTarget.dataset.host);
+        const { appId, app } = actionTarget.dataset;
+        const sameApp = appId && state.streamApp?.id != null ? String(appId) === String(state.streamApp.id) : (app || '') === (state.streamApp?.name || '');
+        if (host && host.id === state.streamHost?.id && sameApp) returnToStream();
+        else showToast(t('stream.busy', { app: state.streamApp?.name || t('common.desktop') }), t('stream.busyDetail'), 'warning');
+      } else openStream(actionTarget.dataset.host, actionTarget.dataset.app, actionTarget.dataset.appId);
+    }
   });
 
   document.addEventListener('submit', (event) => { if (event.target.matches('#pairForm')) handlePairSubmit(event); if (event.target.matches('#hostForm')) void handleHostSave(event); });
