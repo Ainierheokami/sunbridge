@@ -123,7 +123,9 @@
     let hwheelRemainder = 0;
     let gamepadFrame = null;
     let stopped = false;
-    let held = null; // events held back while a paste waits for the clipboard to reach the host
+    // Events held back while a paste waits for the clipboard to reach the host: { events: [[event, paste]], open,
+    // paste, dropped }. Pasting again meanwhile adds to it; it all goes out once the last paste is settled.
+    let held = null;
     const stats = { events: 0, pointerLocked: false, gamepads: 0, sticky: [] };
     // Modifiers latched from the touch key bar (no physical Ctrl / Alt / Win on a phone): they go down before
     // the next key or typed character and come up after it.
@@ -158,7 +160,7 @@
     // Discrete events (keys/buttons) go out in the same task; motion is coalesced to one message per task.
     const push = (event) => {
       if (!active()) return;
-      if (held) { held.push(event); return; }
+      if (held) { held.events.push([event, held.paste]); return; }
       queue.push(event);
       schedule();
     };
@@ -177,17 +179,23 @@
 
     // A promise resolving false drops the held paste key. Other keys, including modifier releases, still go out.
     const holdUntil = (promise, pasteKey, timeoutMs = 3000) => {
-      held = held || [];
-      let timer = null;
+      const hold = held = held || { events: [], open: 0, paste: 0, dropped: new Set() };
+      const paste = ++hold.paste;
+      hold.open += 1;
+      let settled = false;
       const release = (value) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        if (!held) return;
-        let events = held;
+        if (value === false) hold.dropped.add(paste);
+        hold.open -= 1;
+        if (hold.open || held !== hold) return;
         held = null;
-        if (value === false) events = events.filter((event) => !(event.kind === 'key' && event.keyCode === pasteKey));
-        events.forEach(push);
+        for (const [event, during] of hold.events) {
+          if (!(event.kind === 'key' && event.keyCode === pasteKey && hold.dropped.has(during))) push(event);
+        }
       };
-      timer = setTimeout(release, timeoutMs);
+      const timer = setTimeout(release, timeoutMs);
       Promise.resolve(promise).catch(() => {}).then(release);
     };
 

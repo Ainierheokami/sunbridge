@@ -18,6 +18,8 @@
 // in progress (the bridge then drops it before it reaches the host clipboard).
 // Size limits: content over MAX_BYTES (the bridge's cap) is refused up front; content of getConfirmBytes() or
 // more is only sent or received once onConfirm says so (a large image can also go scaled down instead).
+// Coming back to the page sends the clipboard by itself, and the user's Ctrl+V often lands while that is still
+// going: the same content joins the transfer under way instead of cancelling it and starting over.
 (function () {
   'use strict';
 
@@ -87,6 +89,9 @@
   // Longest side of an image sent scaled down.
   const SCALED_MAX_SIDE = 1920;
 
+  // How long a Ctrl+V is held for the upload (input.js lets go by itself a little later).
+  const PASTE_HOLD_MS = 2800;
+
   const cancelledError = () => Object.assign(new Error('Cancelled'), { name: 'AbortError' });
 
   // XHR for its progress events (fetch has no upload progress). transfer.abort is set to cancel it.
@@ -115,7 +120,7 @@
     let localFingerprint = null; // what this device's clipboard is known to hold (last sent from or written to it)
     let pendingInbound = null;
     let readBlocked = false;
-    let busy = false;
+    let busy = 0; // sends (or clipboard reads) under way
     let stopped = false;
     let pasteWaiter = null; // { resolve, timer } while a Ctrl+V waits for the paste event
     const transfers = { send: null, receive: null }; // { cancelled, abort, progress } of each direction's transfer
@@ -147,11 +152,21 @@
 
     const TERMINAL = new Set(['done', 'failed', 'cancelled', 'idle']);
     const abortTransfer = (current) => { if (!current) return; current.cancelled = true; current.abort?.(); };
-    // One transfer per direction: a new one supersedes the one before it.
+    // One transfer per direction: a new one supersedes the one before it, whose progress leaves without a word
+    // (the user cancelled nothing).
     const beginTransfer = (direction) => {
-      abortTransfer(transfers[direction]);
-      const current = { direction, cancelled: false, abort: null, shown: false, ended: false };
+      const previous = transfers[direction];
+      if (previous) {
+        if (previous.shown && !previous.ended) previous.progress({ phase: 'idle' });
+        previous.superseded = true;
+        abortTransfer(previous);
+      }
+      // print: fingerprint of what it sends, once known. asking: waits for the user's answer. late: a Ctrl+V
+      // stopped waiting for it. joined: letGo() of the pastes that wait for it too.
+      const current = { direction, cancelled: false, superseded: false, abort: null, shown: false, ended: false, sent: false, print: null, asking: false, late: false, joined: [] };
+      current.done = new Promise((resolve) => { current.finish = resolve; });
       current.progress = (progress) => {
+        if (current.superseded) return;
         current.shown = true;
         if (TERMINAL.has(progress.phase)) current.ended = true;
         onProgress({ direction, ...progress });
@@ -163,17 +178,18 @@
     const endTransfer = (current) => {
       if (transfers[current.direction] === current) transfers[current.direction] = null;
       if (current.shown && !current.ended) current.progress({ phase: 'idle' });
+      current.finish(current.sent);
     };
     const checkCancelled = (current) => { if (current.cancelled || stopped) throw cancelledError(); };
 
     // Size limits before anything goes out: too large is refused, large asks first. Resolves the content to
     // send (possibly scaled down) or null. onAsk() runs before the question (a held Ctrl+V lets go then).
-    async function approve(content, print, manual, current, onAsk) {
+    async function approve(content, print, origin, current, onAsk) {
       const size = content.mime === 'text/plain' ? new Blob([content.data]).size : content.data.size;
       if (size > MAX_BYTES) { onAsk?.(); onNotice('too-large', content, null, null, { size, max: MAX_BYTES }); return null; }
       if (size < getConfirmBytes()) return content;
       // Declined before and offered again only because the page got focus back: stay quiet.
-      if (!manual && print === declinedFingerprint) return null;
+      if (origin === 'focus' && print === declinedFingerprint) return null;
       const dims = content.mime === 'text/plain' ? null : await imageSize(content.data);
       checkCancelled(current);
       onAsk?.();
@@ -190,11 +206,16 @@
       return content;
     }
 
-    async function upload(content, manual, current, onAsk) {
-      const print = await fingerprint(content);
+    // origin: 'focus' (by itself, the page got focus back), 'paste' (Ctrl+V on the stream), 'button' or 'drop'.
+    async function upload(content, origin, current, letGo) {
+      const manual = origin === 'button' || origin === 'drop';
+      const print = current.print = await fingerprint(content);
       if (print === lastFingerprint && !manual) return false;
       checkCancelled(current);
-      const approved = await approve(content, print, manual, current, onAsk);
+      const approved = await approve(content, print, origin, current, () => {
+        current.asking = true;
+        [letGo, ...current.joined].forEach((release) => release?.());
+      });
       if (!approved) return false;
       const body = approved.mime === 'text/plain' ? new Blob([approved.data], { type: 'text/plain' }) : approved.data;
       const total = body.size;
@@ -225,8 +246,9 @@
       // The original's fingerprint: the scaled copy stands for it, so it is not offered again on focus.
       lastFingerprint = print;
       localFingerprint = approved.scaled ? await fingerprint(approved) : print;
-      // A Ctrl+V let go while the user decided pasted nothing: say where the content is now.
-      if (manual === 'drop' || (current.asked && !manual)) onNotice('dropped', approved);
+      current.sent = true;
+      // A Ctrl+V let go before the content was there pasted nothing: say where it is now.
+      if (origin === 'drop' || (!manual && (current.asked || current.late))) onNotice('dropped', approved);
       else if (manual) onNotice('sent', approved);
       return true;
     }
@@ -276,63 +298,97 @@
       return null;
     }
 
-    async function sendSnapshot(snap, manual, onAsk) {
+    // Wait for a transfer under way that carries the same content.
+    async function join(running, letGo) {
+      if (running.asking) letGo?.();
+      running.joined.push(letGo);
+      const sent = await running.done;
+      if (!sent && running.print !== lastFingerprint) letGo?.();
+      return sent;
+    }
+
+    // The transfer under way when the snapshot holds the very same content. A picture in another format isn't
+    // compared: it would have to be converted first.
+    async function sameUnderWay(snap) {
+      if (!transfers.send?.print) return null;
+      const image = snap.files.find((file) => file.type.startsWith('image/'));
+      if (image && (image.type !== 'image/png' || image.size > MAX_BYTES)) return null;
+      const content = image ? { mime: 'image/png', data: image } : snap.text ? { mime: 'text/plain', data: snap.text } : null;
+      const print = content && await fingerprint(content);
+      const running = transfers.send;
+      return print && running && !running.cancelled && running.print === print ? running : null;
+    }
+
+    // letGo(): the content won't be on the host in time (a question is open, the transfer failed or was
+    // cancelled), so a held Ctrl+V is dropped rather than paste what the host had before.
+    async function sendSnapshot(snap, origin, letGo) {
       if (!sendActive() || !snap) return false;
       // Files the host can paste as files: anything but a single picture.
       const picture = snap.files.length === 1 && !snap.folders && snap.files[0].type.startsWith('image/') && capability.image;
       if (onFiles && (snap.files.length || snap.folders) && !picture) {
-        busy = true;
+        busy += 1;
         try {
           return await onFiles(snap);
         } finally {
-          busy = false;
+          busy -= 1;
           onState(state());
         }
       }
-      busy = true;
+      const running = await sameUnderWay(snap);
+      if (running) {
+        if (origin === 'drop') running.late = true; // tells the user once it is there
+        return join(running, letGo);
+      }
+      busy += 1;
       const current = beginTransfer('send');
       try {
-        const content = await contentOf(snap, manual, current);
+        const content = await contentOf(snap, origin === 'drop', current);
         if (content === AS_FILES) {
           endTransfer(current);
           return await onFiles(snap);
         }
-        return content ? await upload(content, manual, current, onAsk) : false;
+        return content ? await upload(content, origin, current, letGo) : false;
       } catch (error) {
+        letGo?.();
         if (error?.name === 'AbortError') { if (!current.ended) current.progress({ phase: 'cancelled' }); }
         else onNotice('send-failed', null, error);
         return false;
       } finally {
         endTransfer(current);
-        busy = false;
+        busy -= 1;
         onState(state());
       }
     }
 
-    async function sendLocal(manual, onAsk) {
-      if (!sendActive() || busy) return false;
-      busy = true;
+    async function sendLocal(origin, letGo) {
+      if (!sendActive()) return false;
+      if (busy) return origin !== 'focus' && transfers.send?.print ? join(transfers.send, letGo) : false;
+      busy += 1;
+      const manual = origin === 'button';
       const current = beginTransfer('send');
       try {
         const content = await readLocal();
         readBlocked = false;
         if (!content) { if (manual) onNotice('empty'); return false; }
         checkCancelled(current);
-        return await upload(content, manual, current, onAsk);
+        return await upload(content, origin, current, letGo);
       } catch (error) {
         // NotAllowedError: no permission, or a browser that only allows reading during a click.
-        if (error?.name === 'AbortError') {
-          if (!current.ended) current.progress({ phase: 'cancelled' });
-        } else if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
+        if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') {
           readBlocked = true;
           if (manual) onNotice('read-blocked');
-        } else if (manual) {
+          return false;
+        }
+        letGo?.();
+        if (error?.name === 'AbortError') {
+          if (!current.ended) current.progress({ phase: 'cancelled' });
+        } else if (origin !== 'focus' || current.joined.length) {
           onNotice('send-failed', null, error);
         }
         return false;
       } finally {
         endTransfer(current);
-        busy = false;
+        busy -= 1;
         onState(state());
       }
     }
@@ -407,51 +463,52 @@
     // paste event here falls back to reading the clipboard (the keypress allows that).
     function beforePaste({ fromKeybar = false } = {}) {
       if (!sendActive()) return null;
-      if (fromKeybar) return sendLocal(true);
+      if (fromKeybar) return sendLocal('button');
       if (pasteWaiter) pasteWaiter.resolve();
       return new Promise((resolve) => {
-        // resolve(false): the content needs the user's go-ahead first, so the held Ctrl+V is dropped (it would
-        // paste the host's old content); the user pastes on the host once it is there.
+        // resolve(false) drops the held Ctrl+V (see letGo): the user pastes on the host once the content is there.
         const waiter = { resolve: (value) => { clearTimeout(waiter.timer); if (pasteWaiter === waiter) pasteWaiter = null; resolve(value); } };
-        waiter.timer = setTimeout(() => {
-          if (pasteWaiter !== waiter) return;
-          pasteWaiter = null;
-          let asked = false;
-          sendLocal(false, () => { asked = true; resolve(false); }).finally(() => { if (!asked) resolve(); });
-        }, 100);
+        waiter.timer = setTimeout(() => { if (pasteWaiter === waiter) holdPaste((letGo) => sendLocal('paste', letGo)); }, 100);
         pasteWaiter = waiter;
       });
     }
-    const onPaste = (event) => {
-      if (!pasteWaiter || stopped) return;
+    function holdPaste(send) {
       const waiter = pasteWaiter;
       pasteWaiter = null;
       clearTimeout(waiter.timer);
+      const timer = setTimeout(() => {
+        if (!transfers.send) return;
+        transfers.send.late = true;
+        waiter.resolve(false);
+      }, PASTE_HOLD_MS);
+      void send(() => waiter.resolve(false)).finally(() => { clearTimeout(timer); waiter.resolve(); });
+    }
+    const onPaste = (event) => {
+      if (!pasteWaiter || stopped) return;
       event.preventDefault();
       const snap = snapshot(event.clipboardData);
       pendingInbound = null;
-      let asked = false;
-      void sendSnapshot(snap, false, () => { asked = true; waiter.resolve(false); }).finally(() => { if (!asked) waiter.resolve(); });
+      holdPaste((letGo) => sendSnapshot(snap, 'paste', letGo));
     };
 
     // Host content still waiting to be written, unless this device's clipboard changed meanwhile (the user
     // copied something here after it arrived): that is newer, it goes to the host and the waiting one is dropped.
     async function writePendingOrSend() {
       const pending = pendingInbound;
-      if (!pending) return void sendLocal(false);
+      if (!pending) return void sendLocal('focus');
       if (busy) return;
       let local = null;
-      busy = true;
+      busy += 1;
       try {
         if ((await navigator.permissions.query({ name: 'clipboard-read' })).state === 'granted') local = await readLocal();
       } catch { /* can't tell: the waiting content wins, as before */ } finally {
-        busy = false;
+        busy -= 1;
       }
       if (pendingInbound !== pending || stopped) return;
       if (local && localFingerprint && (await fingerprint(local)) !== localFingerprint) {
         pendingInbound = null;
         onState(state());
-        void sendLocal(false);
+        void sendLocal('focus');
       } else {
         void writeLocal(pending);
       }
@@ -473,7 +530,7 @@
         if (ready === controlReady) return;
         controlReady = ready;
         onState(state());
-        if (ready && sendActive() && document.hasFocus()) void sendLocal(false);
+        if (ready && sendActive() && document.hasFocus()) void sendLocal('focus');
       },
       setCapability(next) {
         const value = { text: Boolean(next?.text), image: Boolean(next?.image) };
@@ -482,10 +539,10 @@
         if (changed) {
           onState(state());
           // The host just started accepting: offer what is on this device's clipboard now.
-          if (sendActive() && document.hasFocus()) void sendLocal(false);
+          if (sendActive() && document.hasFocus()) void sendLocal('focus');
         }
       },
-      sendNow: () => sendLocal(true),
+      sendNow: () => sendLocal('button'),
       beforePaste,
       // A drop on the stream: put the dropped image (or text) on the host's clipboard.
       sendDataTransfer: (transfer) => sendSnapshot(snapshot(transfer), 'drop'),
