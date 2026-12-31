@@ -1642,13 +1642,14 @@
     clearTimeout(clipboardProgressTimer);
     if (qs('#streamTransfer')) qs('#streamTransfer').hidden = true;
     state.mediaGatewayGeneration += 1;
+    // Before the gateway closes: held keys and gamepad sticks are let go over it.
+    state.touchBar?.destroy();
+    state.touchBar = null;
+    try { state.inputController?.stop?.(); } catch { /* already stopped */ }
+    state.inputController = null;
     try { state.mediaGateway?.close?.(1000, 'client stopped'); } catch { /* already closed */ }
     try { state.videoPipeline?.stop?.(); } catch { /* already stopped */ }
     try { state.audioPipeline?.stop?.(); } catch { /* already stopped */ }
-    try { state.inputController?.stop?.(); } catch { /* already stopped */ }
-    state.inputController = null;
-    state.touchBar?.destroy();
-    state.touchBar = null;
     state.mediaGateway = null;
     state.videoPipeline = null;
     state.audioPipeline = null;
@@ -3017,6 +3018,7 @@
     const fpsOptions = [['', t('hostm.followGlobal', { value: state.settings.fps + ' fps' })], ...FRAME_RATES.map((fps) => [String(fps), fps + ' fps'])];
     const controlOptions = [['', t('hostm.followGlobal', { value: t('control.' + state.settings.controlMode) })], ['desktop', t('control.desktop')], ['game', t('control.game')]];
     const bitrateModeOptions = [['', t('hostm.followGlobal', { value: t('bitrate.' + state.settings.bitrateMode) })], ['auto', t('bitrate.auto')], ['fixed', t('bitrate.fixed')]];
+    const physicalScreenOptions = [['', t('hostm.physicalHost')], ['off', t('hostm.physicalOff')], ['artwork', t('hostm.physicalArtwork')]];
     if (stream.fps && !FRAME_RATES.includes(stream.fps)) fpsOptions.push([String(stream.fps), stream.fps + ' fps']);
     const select = (name, options, value) => '<select name="' + name + '">' + options.map(([optionValue, label]) => '<option value="' + esc(optionValue) + '"' + (String(optionValue) === String(value || '') ? ' selected' : '') + '>' + esc(label) + '</option>').join('') + '</select>';
     const primaryAction = hostIsOnline(host)
@@ -3038,6 +3040,7 @@
         '<fieldset class="host-section"><legend>' + esc(t('hostm.stream')) + '</legend>' +
           '<div class="host-grid host-grid-3">' + field(t('hostm.resolution'), select('resolution', resolutionOptions, currentResolution), ' host-select') + field(t('hostm.fps'), select('fps', fpsOptions, stream.fps), ' host-select') + field(t('hostm.bitrate'), input('bitrate', stream.bitrateKbps ? stream.bitrateKbps / 1000 : '', '', 'inputmode="decimal"')) + '</div>' +
           '<div class="host-grid host-grid-2">' + field(t('settings.controlMode'), select('controlMode', controlOptions, stream.controlMode), ' host-select') + field(t('settings.bitrateMode'), select('bitrateMode', bitrateModeOptions, stream.bitrateMode), ' host-select') + '</div>' +
+          (host.physicalScreenModes || stream.physicalScreen ? '<div class="host-grid">' + field(t('hostm.physicalScreen'), select('physicalScreen', physicalScreenOptions, stream.physicalScreen), ' host-select') + '</div><p class="host-hint">' + esc(t('hostm.physicalHint')) + '</p>' : '') +
           '<p class="host-hint">' + esc(t('hostm.streamHint')) + '</p>' +
         '</fieldset>' +
         '<div class="host-form-footer"><button class="primary-button" type="submit"><span>' + esc(t('hostm.save')) + '</span><span data-icon="check" aria-hidden="true"></span></button></div>' +
@@ -3085,7 +3088,7 @@
       httpPort: value('httpPort') || null,
       httpsPort: value('httpsPort') || null,
       mac: value('mac') || null,
-      stream: { width, height, adaptive, keepHostResolution, fps: Number(value('fps')) || null, bitrateKbps: bitrate ? Math.round(Number(bitrate) * 1000) || bitrate : null, controlMode: value('controlMode') || null, bitrateMode: value('bitrateMode') || null },
+      stream: { width, height, adaptive, keepHostResolution, fps: Number(value('fps')) || null, bitrateKbps: bitrate ? Math.round(Number(bitrate) * 1000) || bitrate : null, controlMode: value('controlMode') || null, bitrateMode: value('bitrateMode') || null, physicalScreen: form.physicalScreen ? form.physicalScreen.value || null : host.stream?.physicalScreen || null },
     };
   };
 

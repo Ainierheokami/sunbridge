@@ -12,6 +12,7 @@ import { URL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { ControlStream, encodeBrowserInput } from './control.mjs';
+import { GamepadSlots } from './gamepads.mjs';
 import { createAuth } from './auth.mjs';
 import { createLog, LOG_CATEGORIES } from './log.mjs';
 import { rtcSupport, answerOffer, fragmentFrame } from './webrtc.mjs';
@@ -679,6 +680,7 @@ function hostPublic(host) {
     mac: host.mac || null,
     stream: normalizeStreamSettings(host.stream),
     // What the host encodes (from /serverinfo), so the page can pick a decoder for it; null until read.
+    physicalScreenModes: Boolean(host.serverInfo?.physicalScreenModes),
     codecs: host.serverInfo ? hostCodecList(host.serverInfo.serverCodecModeSupport || 0) : null,
   };
 }
@@ -686,6 +688,8 @@ function hostPublic(host) {
 function hostCodecList(flags) {
   return ['h264', flags & SCM_HEVC && 'hevc', flags & SCM_AV1_MAIN8 && 'av1'].filter(Boolean);
 }
+
+const PHYSICAL_SCREENS = ['off', 'artwork'];
 
 // Per-host stream overrides; null means "use the client default" (bitrate: derived from resolution and fps).
 function normalizeStreamSettings(input) {
@@ -707,6 +711,8 @@ function normalizeStreamSettings(input) {
     controlMode: ['desktop', 'game'].includes(source.controlMode) ? source.controlMode : null,
     // 'auto': adapt the bitrate to the bridge -> browser link; 'fixed': always the configured bitrate.
     bitrateMode: ['auto', 'fixed'].includes(source.bitrateMode) ? source.bitrateMode : null,
+    // The host's real screens while streaming; null leaves it to the host's own setting.
+    physicalScreen: PHYSICAL_SCREENS.includes(source.physicalScreen) ? source.physicalScreen : null,
   };
   if ((stream.width === null) !== (stream.height === null)) throw bridgeError('分辨率需要同时设置宽和高', 'INVALID_STREAM_SETTINGS', { statusCode: 400 });
   return stream;
@@ -832,6 +838,8 @@ function parseServerInfo(xml) {
     httpPort: Number(xmlText(xml, 'ExternalPort', DEFAULT_HTTP_PORT)) || DEFAULT_HTTP_PORT,
     paired: xmlText(xml, 'paired', null),
     currentGame: Number(xmlText(xml, 'currentgame', 0)) || 0,
+    // Foundation Sunshine: the host's real screens can go dark or show a picture while streaming.
+    physicalScreenModes: Number(xmlText(xml, 'FoundationPhysicalScreenModes', 0)) || 0,
     serverCodecModeSupport: Number(xmlText(xml, 'ServerCodecModeSupport', 0)) || 0,
     statusCode: xmlStatus(xml),
   };
@@ -1059,7 +1067,10 @@ function requestHost(host, endpoint, params = {}, options = {}) {
 function assertSunshineSuccess(result, operation) {
   const status = xmlStatus(result.body);
   if (Number.isFinite(status) && status >= 400) {
-    throw bridgeError(`Sunshine ${operation} 返回协议状态 ${status}`, 'SUNSHINE_REQUEST_FAILED', { statusCode: status, operation });
+    const reason = xmlAttr(result.body, 'root', 'status_message', null) || '';
+    if (status === 409 && /physical screen mode/i.test(reason)) throw bridgeError('主机上还有另一个串流，它的“实体屏”方式和这里选的不同。请先断开那个串流，或把这里改成一样的', 'SUNSHINE_REQUEST_FAILED', { statusCode: status, operation });
+    if (status === 409 && /instance changed/i.test(reason)) throw bridgeError('主机上的应用已经退出或换成了另一个，无法恢复会话', 'HOST_APP_EXITED', { statusCode: status, operation, fatal: true });
+    throw bridgeError(`Sunshine ${operation} 返回协议状态 ${status}${reason ? `：${reason}` : ''}`, 'SUNSHINE_REQUEST_FAILED', { statusCode: status, operation });
   }
   return result;
 }
@@ -2090,7 +2101,7 @@ class QuicMediaGatewayClient {
           this.armKeyframeRetry();
         }
       } else if (message?.type === 'input') {
-        handleBrowserInput(this.session, message);
+        handleBrowserInput(this.session, message, this);
       } else if (message?.type === 'switch-codec') {
         switchVideoCodec(this.session, message.codecs);
       } else if (message?.type === 'request-idr') {
@@ -2372,7 +2383,7 @@ class MediaGatewayClient {
           this.armKeyframeRetry();
         }
       } else if (message?.type === 'input') {
-        handleBrowserInput(this.session, message);
+        handleBrowserInput(this.session, message, this);
       } else if (message?.type === 'webrtc-offer' && typeof message.sdp === 'string') {
         void this.startRtc(message.sdp);
       } else if (message?.type === 'webrtc-close') {
@@ -2695,6 +2706,7 @@ function removeMediaGatewayClient(client) {
   if (!mediaGatewayClients.delete(client)) return;
   const session = client.session;
   if (activeSession === session) {
+    releaseClientGamepads(session, client);
     const nextState = mediaGatewayClientCount(session) ? 'connected' : 'waiting';
     updateMediaGatewayState(session, nextState);
   }
@@ -3169,13 +3181,32 @@ function activeControl(session) {
   return control?.connected ? control : null;
 }
 
-function handleBrowserInput(session, message) {
+const gamepadSlots = new WeakMap(); // session -> GamepadSlots
+function sessionGamepads(session) {
+  if (!gamepadSlots.has(session)) gamepadSlots.set(session, new GamepadSlots());
+  return gamepadSlots.get(session);
+}
+
+const GAMEPAD_LINGER_MS = 5000;
+function releaseClientGamepads(session, client) {
+  const release = (method) => {
+    const control = activeControl(session);
+    for (const event of sessionGamepads(session)[method](client, Boolean(control))) control.sendInput(...encodeBrowserInput(event));
+  };
+  release('rest');
+  setTimeout(() => release('drop'), GAMEPAD_LINGER_MS).unref();
+}
+
+function handleBrowserInput(session, message, client) {
   const control = activeControl(session);
+  const incoming = (Array.isArray(message.events) ? message.events : [message]).slice(0, 256);
+  // Also without a connection to the host: gamepads that arrive meanwhile are announced once it is up.
+  const events = incoming.flatMap((event) => (event?.kind === 'gamepad' || event?.kind === 'gamepad-arrival'
+    ? sessionGamepads(session).route(event, client, Boolean(control)) : [event]));
   if (!control) return false;
-  const events = Array.isArray(message.events) ? message.events : [message];
   const input = session.transport.input;
   let sent = 0;
-  for (const event of events.slice(0, 256)) {
+  for (const event of events) {
     let encoded = null;
     try { encoded = encodeBrowserInput(event); } catch { encoded = null; }
     if (!encoded) continue;
@@ -3223,6 +3254,7 @@ async function startControlStream(session, runtime) {
     control.enet.ownsSocket = true;
   }
   runtime.control = control;
+  sessionGamepads(session).reset();
   Object.assign(input, { state: 'connecting', errorCode: null, error: null });
   emitSessionEvent('input-connecting', { serverPort: setup.serverPort });
   control.on('close', (reason) => {
@@ -3253,7 +3285,10 @@ async function startControlStream(session, runtime) {
       void reconnectSession(session, 'host-error');
     }
   });
-  control.on('rumble', (rumble) => broadcastGatewayJson(session, { type: 'rumble', ...rumble }));
+  control.on('rumble', (rumble) => {
+    const target = sessionGamepads(session).target(rumble.controller);
+    target?.client.sendJson({ type: 'rumble', ...rumble, controller: target.number });
+  });
   control.on('hdr', (hdr) => broadcastGatewayJson(session, { type: 'hdr', ...hdr }));
   control.on('clipboard', (frame) => { void receiveHostClipboard(session, frame); });
   try {
@@ -3685,6 +3720,7 @@ async function launchHost(input) {
   const videoCodec = hdrCodec || pickVideoCodec(hostCodecs, input.videoCodecs);
   const hdr = Boolean(hdrCodec);
   if (hdr) Object.assign(launchOptions, HDR_LAUNCH_OPTIONS);
+  if (stream.physicalScreen && (info || host.serverInfo)?.physicalScreenModes) launchOptions.physicalScreenMode = stream.physicalScreen;
   const codecNegotiation = { ...describeCodecNegotiation(hostCodecs, info ? 'serverinfo' : host.serverInfo ? 'cached' : 'unavailable', input, videoCodec), hdr, hdrRequested: input.hdr === true };
   // Whole frames to the browser (no FEC parity / RTP headers): the encoder may then use the bandwidth FEC took.
   const frameTransport = input.frames === true;
@@ -3726,6 +3762,7 @@ async function launchHost(input) {
     reconnect: null,
     startedAt: new Date().toISOString(),
     sessionUrl: xmlText(response.body, 'sessionUrl0', null),
+    appInstance: xmlText(response.body, 'appInstance', null),
     controlPlane: 'started',
     mediaTransport: 'waiting',
     transport: {
@@ -4094,7 +4131,11 @@ function reconnectSession(session, reason, size = null) {
       try {
         const riKey = randomBytes(16);
         const riKeyId = crypto.randomInt(1, 0x7fffffff);
-        const response = assertSunshineSuccess(await requestHost(host, '/resume', sunshineStreamParams(session, riKey, riKeyId), { secure: true }), '/resume');
+        const response = assertSunshineSuccess(await requestHost(host, '/resume', {
+          ...sunshineStreamParams(session, riKey, riKeyId),
+          // Foundation Sunshine: only this run of the app; when it ended, don't join or start another one.
+          ...(session.appInstance ? { resumeInstance: session.appInstance, appid: session.appId } : {}),
+        }, { secure: true }), '/resume');
         if (xmlText(response.body, 'resume', '0') === '0') throw bridgeError('主机上的应用已经退出，无法恢复会话', 'HOST_APP_EXITED', { fatal: true });
         if (activeSession !== session) return false;
         sessionSecrets.set(session, { riKey, riKeyId });
@@ -5377,6 +5418,8 @@ function shutdown({ restart = false } = {}) {
   shuttingDown = true;
   closeMediaGatewayClients(activeSession, 1001, restart ? 'bridge restarting' : 'bridge shutting down');
   closeSessionEventStreams();
+  // Say goodbye to the host, or it keeps this stream and its gamepads until its own timeout (about 10 s).
+  stopRuntime(sessionRuntime);
   LOG.info('system', restart ? 'restarting' : 'stopped', restart ? 'Sunbridge 正在重启' : 'Sunbridge 已停止');
   let exited = false;
   const exit = () => {

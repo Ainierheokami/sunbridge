@@ -91,6 +91,10 @@
   // 'desktop' never locks it: absolute positions, local cursor, touch gestures and a soft keyboard.
   const isEditable = (element) => Boolean(element && (element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)));
 
+  // This page, for the bridge: its gamepads keep their place on the host when its socket reconnects.
+  const PAGE_ID = globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const NEUTRAL_PAD = { buttons: 0, leftTrigger: 0, rightTrigger: 0, leftStickX: 0, leftStickY: 0, rightStickX: 0, rightStickY: 0 };
+
   // Keyboard input goes two ways:
   //   - raw keys (the default): physical keys as virtual-key codes, and the host's own input method composes
   //     text. This device's input method must stay out of it, or both compose the same keys. A non-editable
@@ -283,7 +287,7 @@
       push({ kind: 'key', keyCode: vk, down: false, modifiers: modifiersOf(event) });
     }, true);
     on(window, 'blur', releaseAll);
-    on(document, 'visibilitychange', () => { if (document.hidden) releaseAll(); });
+    on(document, 'visibilitychange', () => { if (document.hidden) { releaseAll(); restPads(); } });
 
     // ----- mouse -----
     const requestCapture = () => {
@@ -597,6 +601,21 @@
       while (used.has(controllerNumber) && controllerNumber < 15) controllerNumber += 1;
       return controllerNumber;
     };
+    // Nothing held any more; also unplugs it when the gamepad has just left the mask. Unlike push() this works while
+    // input is paused (page hidden, settings open).
+    const neutralPad = (controllerNumber) => {
+      queue.push({ kind: 'gamepad', page: PAGE_ID, controllerNumber, activeGamepadMask: controllerMask(), ...NEUTRAL_PAD });
+      flush();
+    };
+    // Gamepads aren't read while the page is hidden or the settings are open: let go of what they held, or the
+    // host would keep walking. The next state that is read goes out again.
+    const restPads = () => {
+      for (const pad of virtualPad ? [...pads.values(), virtualPad] : pads.values()) {
+        if (!pad.lastKey) continue;
+        pad.lastKey = '';
+        neutralPad(pad.controllerNumber);
+      }
+    };
     const pollGamepads = () => {
       gamepadFrame = null;
       if (stopped) return;
@@ -610,16 +629,17 @@
           stats.gamepads = pads.size;
           notify();
         }
-        if (!active()) continue;
+        if (!active()) { restPads(); continue; }
         if (!pad.arrived) {
           pad.arrived = true;
           const hasRumble = Boolean(gamepad.vibrationActuator);
-          push({ kind: 'gamepad-arrival', controllerNumber: pad.controllerNumber, type: 1, capabilities: 0x01 | (hasRumble ? 0x02 : 0), supportedButtonFlags: 0x20f7ff });
+          push({ kind: 'gamepad-arrival', page: PAGE_ID, controllerNumber: pad.controllerNumber, type: 1, capabilities: 0x01 | (hasRumble ? 0x02 : 0), supportedButtonFlags: 0x20f7ff });
         }
         let buttons = 0;
         gamepad.buttons.forEach((button, index) => { if (button?.pressed && GAMEPAD_BUTTONS[index]) buttons |= GAMEPAD_BUTTONS[index]; });
         const state = {
           kind: 'gamepad',
+          page: PAGE_ID,
           controllerNumber: pad.controllerNumber,
           activeGamepadMask: controllerMask(),
           buttons,
@@ -646,7 +666,7 @@
       pads.delete(event.gamepad.index);
       stats.gamepads = pads.size;
       // Report a neutral state with this controller removed from the active mask.
-      push({ kind: 'gamepad', controllerNumber: pad.controllerNumber, activeGamepadMask: controllerMask(), buttons: 0, leftTrigger: 0, rightTrigger: 0, leftStickX: 0, leftStickY: 0, rightStickX: 0, rightStickY: 0 });
+      neutralPad(pad.controllerNumber);
       notify();
     });
     if (navigator.getGamepads && Array.from(navigator.getGamepads()).some(Boolean)) startGamepadPolling();
@@ -659,16 +679,17 @@
         if (!virtualPad) return;
         const { controllerNumber } = virtualPad;
         virtualPad = null;
-        push({ kind: 'gamepad', controllerNumber, activeGamepadMask: controllerMask(), buttons: 0, leftTrigger: 0, rightTrigger: 0, leftStickX: 0, leftStickY: 0, rightStickX: 0, rightStickY: 0 });
+        neutralPad(controllerNumber);
         if (navigator.vibrate) navigator.vibrate(0);
         return;
       }
       if (!virtualPad) {
         virtualPad = { controllerNumber: freeControllerNumber(), lastKey: '' };
-        push({ kind: 'gamepad-arrival', controllerNumber: virtualPad.controllerNumber, type: 1, capabilities: 0x01 | (navigator.vibrate ? 0x02 : 0), supportedButtonFlags: 0xf7ff });
+        push({ kind: 'gamepad-arrival', page: PAGE_ID, controllerNumber: virtualPad.controllerNumber, type: 1, capabilities: 0x01 | (navigator.vibrate ? 0x02 : 0), supportedButtonFlags: 0xf7ff });
       }
       const state = {
         kind: 'gamepad',
+        page: PAGE_ID,
         controllerNumber: virtualPad.controllerNumber,
         activeGamepadMask: controllerMask(),
         buttons: input.buttons >>> 0,
@@ -730,6 +751,7 @@
       stop() {
         if (stopped) return;
         releaseAll();
+        restPads();
         stopped = true;
         if (motionFrame != null) cancelAnimationFrame(motionFrame);
         motionFrame = null;
